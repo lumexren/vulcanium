@@ -39,7 +39,7 @@ Prebuilt portable `x86_64` binaries (`-bin`) and source packages are available o
 paru -S vulcanium-bin   # or ungoogled-vulcanium-bin / helcanium-bin
 ```
 
-`vulcanium` and `ungoogled-vulcanium` share `~/.config/chromium` and conflict with `chromium`, `ungoogled-chromium`, and each other. `helcanium` uses Helium's profile directory and can be installed alongside them.
+`vulcanium` and `ungoogled-vulcanium` share `~/.config/chromium` and conflict with `chromium`, `ungoogled-chromium`, and each other. `helcanium` shares `~/.config/net.imput.helium`, conflicts with `helium-browser` (`helium-browser-bin`, `helium-browser-beta-bin`), and can be installed alongside `vulcanium` / `ungoogled-vulcanium`.
 
 ## Build
 

@@ -7,8 +7,8 @@ pkgdesc="Helium Browser with native Wayland Vulkan rendering and Vulkan Video de
 arch=('x86_64')
 url="https://github.com/lumexren/vulcanium"
 license=('BSD-3-Clause')
-provides=('helcanium')
-conflicts=('helcanium')
+provides=('helcanium' 'helium-browser')
+conflicts=('helium-browser' 'helium-browser-bin' 'helium-browser-beta-bin' 'helcanium')
 depends=(
   'alsa-lib'
   'at-spi2-core'

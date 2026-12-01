@@ -37,10 +37,10 @@ All `.patch` files are applied in the order listed in `patches/series` against C
 ### 3. `wayland/`
 - **Ozone/Wayland, DMA-BUF Pixmaps & PWA Grouping**:
   - Enable Vulkan on Wayland (`0001`), tiled-first implicit GBM modifier fallback before `DRM_FORMAT_MOD_LINEAR` & CSD alpha preservation (`0002`), disable `wp_linux_drm_syncobj_manager_v1` by default only on NVIDIA + Vulkan so AMD/Intel Vulkan and non-Vulkan sessions keep explicit sync (`--enable-wayland-drm-syncobj` / `--disable-wayland-drm-syncobj` CLI overrides, `0003`), and tiled-first Vulkan DMA-BUF pixmap fallback (`InitializeVulkanBuffer`) trying compositor-advertised tiled modifiers before `DRM_FORMAT_MOD_LINEAR` with multi-plane FD export and 8-bit (`RGBA/BGRA/RGBX/BGRX_8888`), 10-bit (`BGRA/RGBA_1010102`), and `RGBA_F16` support (`0004`).
-  - Prefixes Wayland PWA `.desktop` files and `xdg_toplevel` `app_id` with the browser's desktop ID (`vulcanium-*` / `helcanium-*`) so installed web apps group separately from the main browser window (`0007`).
+  - Sets Wayland PWA `StartupWMClass` to `GetXdgAppIdForWebApp` while keeping standard `chrome-<app_id>-<profile>.desktop` filenames so installed web apps group separately from the main browser window (`0007`).
 - Target files:
   - `ui/ozone/platform/wayland/gpu/wayland_surface_factory.cc`, `ui/ozone/platform/wayland/gpu/gbm_pixmap_wayland.{h,cc}`, `ui/ozone/platform/wayland/host/wayland_connection.cc`
-  - `chrome/browser/web_applications/os_integration/web_app_shortcut_linux.cc`, `chrome/browser/shell_integration_linux.cc`
+  - `chrome/browser/shell_integration_linux.cc`
 
 ### 4. `video-decode/`
 - **Vulkan Video Decoding (`VkVideo`)**:
