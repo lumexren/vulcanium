@@ -275,6 +275,15 @@ prepare() {
   # The unbundled brotli doesn't provide brotli:headers
   sed -i '/brotli:headers/ d' third_party/pdfium/core/fxcodec/BUILD.gn
 
+  # The unbundled zstd.gn doesn't define a :headers target (needed by net/ and caspian/)
+  cat >> build/linux/unbundle/zstd.gn <<'EOF'
+
+group("headers") {
+  public_configs = [ ":system_zstd" ]
+  public_deps = [ ":zstd_headers" ]
+}
+EOF
+
   # Link to system tools required by the build
   mkdir -p third_party/node/linux/node-linux-x64/bin \
            third_party/jdk/current/bin \
@@ -405,6 +414,7 @@ build() {
       'clang_use_chrome_plugins=false'
       "clang_version=\"$_clang_version\""
       'chrome_pgo_phase=2'
+      'use_alloc_token=false'
       'v8_metagen_libclang_so="/usr/lib/libclang.so"'
       "v8_metagen_libclang_bindings_dir=\"$_site_packages\""
     )
