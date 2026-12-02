@@ -24,7 +24,7 @@
        gbm_bo_ = gbm_device->CreateBuffer(fourcc_format, size, gbm_flags);
      }
    }
-@@ -255,10 +270,19 @@
+@@ -269,9 +284,18 @@
    // The wl_buffer must be destroyed once this pixmap is destroyed.
    created_wl_buffer_ = true;
  
@@ -37,9 +37,9 @@
 +    }
 +  }
 +
-   // Asks Wayland to create a wl_buffer based on the |file| fd.
+   // Asks Wayland to create a wl_buffer based on the per-plane |fds|.
    buffer_manager_->CreateDmabufBasedBuffer(
-       std::move(fd), visible_area_size_, strides, offsets, modifiers,
+       std::move(fds), visible_area_size_, strides, offsets, modifiers,
 -      gbm_bo_->GetFormat(), plane_count, overlay_plane_data.color_space,
 +      wl_format, plane_count, overlay_plane_data.color_space,
        overlay_plane_data.hdr_metadata, buffer_id_);

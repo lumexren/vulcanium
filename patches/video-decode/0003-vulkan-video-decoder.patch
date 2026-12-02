@@ -1,17 +1,17 @@
 --- a/media/base/decoder.h
 +++ b/media/base/decoder.h
-@@ -59,9 +59,10 @@
+@@ -62,9 +62,10 @@
    kTesting = 17,       // Never send this to UKM, for tests only.
    kOutOfProcess = 18,  // OOPVideoDecoder (Linux and ChromeOS)
    kVideoToolbox = 19,  // VideoToolboxVideoDecoder (Mac)
-+  kVulkan = 20,        // VulkanVideoDecoder (Linux)
+   kDav2d = 20,         // Dav2dVideoDecoder
++  kVulkan = 21,        // VulkanVideoDecoder (Linux)
  
    // Keep this at the end and equal to the last entry.
--  kMaxValue = kVideoToolbox
+-  kMaxValue = kDav2d
 +  kMaxValue = kVulkan
  };
- 
- MEDIA_EXPORT const char* GetDecoderName(AudioDecoderType type);
+ // LINT.ThenChange(//tools/metrics/histograms/enums.xml:VideoDecoderType)
 --- a/media/base/decoder.cc
 +++ b/media/base/decoder.cc
 @@ -59,6 +59,8 @@

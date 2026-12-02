@@ -298,7 +298,7 @@
                                 std::move(scoped_fds[i]));
    }
    handle.modifier = GetFormatModifier();
-@@ -249,13 +435,13 @@
+@@ -243,17 +429,17 @@
  
  void GbmPixmapWayland::CreateDmabufBasedWlBuffer(
      const gfx::OverlayPlaneData& overlay_plane_data) {
@@ -309,12 +309,16 @@
    std::vector<uint32_t> offsets;
    std::vector<uint64_t> modifiers;
  
+   // Each plane may be backed by a separate dmabuf object (e.g. buffers
+   // allocated with disjoint planes), so pass the fd of every plane.
+   std::vector<base::ScopedFD> fds;
+ 
 -  size_t plane_count = gbm_bo_->GetNumPlanes();
 +  size_t plane_count = GetNumberOfPlanes();
    for (size_t i = 0; i < plane_count; ++i) {
      strides.push_back(GetDmaBufPitch(i));
      offsets.push_back(GetDmaBufOffset(i));
-@@ -270,7 +456,9 @@
+@@ -269,7 +455,9 @@
    // The wl_buffer must be destroyed once this pixmap is destroyed.
    created_wl_buffer_ = true;
  

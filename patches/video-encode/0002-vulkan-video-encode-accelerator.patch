@@ -52,12 +52,15 @@
  #if BUILDFLAG(IS_FUCHSIA)
  #include "media/fuchsia/video/fuchsia_video_encode_accelerator.h"
  #endif
-@@ -81,6 +85,16 @@
+@@ -86,6 +87,19 @@
  }
  #endif
  
 +#if BUILDFLAG(IS_LINUX) && BUILDFLAG(ENABLE_VULKAN)
-+std::unique_ptr<VideoEncodeAccelerator> CreateVulkanVEA() {
++std::unique_ptr<VideoEncodeAccelerator> CreateVulkanVEA(
++    const gpu::GpuPreferences&,
++    const gpu::GpuDriverBugWorkarounds&,
++    const gpu::GPUInfo::GPUDevice&) {
 +  if (!base::FeatureList::IsEnabled(kVulkanVideoEncode)) {
 +    return nullptr;
 +  }
@@ -68,19 +71,20 @@
 +
  #if BUILDFLAG(IS_ANDROID)
  std::unique_ptr<VideoEncodeAccelerator> CreateAndroidVEA(
-     const gpu::GpuDriverBugWorkarounds& gpu_workarounds) {
-@@ -171,6 +185,11 @@
-     const gpu::GpuDriverBugWorkarounds& gpu_workarounds,
-     const gpu::GPUInfo::GPUDevice& gpu_device) {
-   std::vector<VEAFactoryFunction> funcs;
+     const gpu::GpuPreferences&,
+@@ -185,5 +199,12 @@
+   if (gpu_preferences.disable_accelerated_video_encode) {
+     return {};
+   }
++
 +#if BUILDFLAG(IS_LINUX) && BUILDFLAG(ENABLE_VULKAN)
 +  if (base::FeatureList::IsEnabled(kVulkanVideoEncode)) {
-+    funcs.push_back(base::BindRepeating(&CreateVulkanVEA));
++    static constexpr VEAFactoryFunction kFactories[] = {&CreateVulkanVEA};
++    return kFactories;
 +  }
 +#endif
+ 
  #if BUILDFLAG(USE_VAAPI) || BUILDFLAG(USE_V4L2_CODEC)
-   // Mirror the decoder's runtime selection so encode and decode share a
-   // consistent hardware backend.
 --- a/content/renderer/render_thread_impl.cc
 +++ b/content/renderer/render_thread_impl.cc
 @@ -1005,7 +1005,8 @@
