@@ -137,3 +137,26 @@
        linux_drm_syncobj_manager_ = wl::Bind<wp_linux_drm_syncobj_manager_v1>(
            registry, name, std::min(version, kMaxLinuxDrmSyncobjVersion));
        if (!linux_drm_syncobj_manager_) {
+--- a/ui/ozone/platform/wayland/host/wayland_syncobj_timeline.cc
++++ b/ui/ozone/platform/wayland/host/wayland_syncobj_timeline.cc
+@@ -107,6 +107,9 @@
+   // It is illegal to call this before the first sync point.
+   CHECK(sync_point_ > 0);
+   // Create a binary syncobj wrapping the fence from the sync_fd.
+   auto temp = DrmSyncobj::Create(drm_);
++  if (!temp) {
++    return false;
++  }
+   if (drm_->SyncobjImportSyncFile(temp->handle, sync_fd)) {
+     DVPLOG(3) << "Unable to import sync file to syncobj";
+     return false;
+@@ -166,6 +169,9 @@
+   int sync_fd;
+   // Create a binary syncobj to wrap the fence at the given sync point.
+   auto temp = DrmSyncobj::Create(drm_);
++  if (!temp) {
++    return base::ScopedFD();
++  }
+   // Destination sync point 0 is used for binary syncobj.
+   if (drm_->SyncobjTransfer(temp->handle, 0, syncobj_->handle, sync_point_,
+                             0)) {
