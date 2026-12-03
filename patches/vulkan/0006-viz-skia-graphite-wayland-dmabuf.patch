@@ -524,6 +524,29 @@
          default:
              return DAWN_VALIDATION_ERROR("Unsupported drm format %x.", drmFormat);
      }
+@@ -193,12 +197,16 @@
+     imageFormatPropsChain.Add(&externalImageFormatProps,
+                               VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES);
+ 
+-    DAWN_TRY_CONTEXT(
+-        CheckVkSuccess(device->fn.GetPhysicalDeviceImageFormatProperties2(
+-                           ToBackend(device->GetPhysicalDevice())->GetVkPhysicalDevice(),
+-                           &imageFormatInfo, &imageFormatProps),
+-                       "vkGetPhysicalDeviceImageFormatProperties2"),
+-        "checking external image import support with %s %s", properties.format, properties.usage);
++    ::VkResult result = device->fn.GetPhysicalDeviceImageFormatProperties2(
++        ToBackend(device->GetPhysicalDevice())->GetVkPhysicalDevice(),
++        &imageFormatInfo, &imageFormatProps);
++    DAWN_INVALID_IF(
++        result == VK_ERROR_FORMAT_NOT_SUPPORTED,
++        "Vulkan external image format %s with usage %s is not supported.",
++        properties.format, properties.usage);
++    DAWN_TRY_CONTEXT(
++        CheckVkSuccess(result, "vkGetPhysicalDeviceImageFormatProperties2"),
++        "checking external image import support with %s %s", properties.format, properties.usage);
+ 
+     VkExternalMemoryFeatureFlags featureFlags =
+         externalImageFormatProps.externalMemoryProperties.externalMemoryFeatures;
 --- a/gpu/command_buffer/service/BUILD.gn
 +++ b/gpu/command_buffer/service/BUILD.gn
 @@ -555,7 +555,7 @@
