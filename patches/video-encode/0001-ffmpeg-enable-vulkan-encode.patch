@@ -98,3 +98,43 @@
      &ff_vp9_decoder,
      &ff_av1_decoder,
      &ff_aac_decoder,
+--- a/third_party/ffmpeg/libavcodec/vulkan_encode.h
++++ b/third_party/ffmpeg/libavcodec/vulkan_encode.h
+@@ -174,6 +174,10 @@
+ 
+     int explicit_qp;
+     int session_reset;
++    uint64_t last_rc_avg_bitrate;
++    uint64_t last_rc_max_bitrate;
++    uint32_t last_rc_fps_num;
++    uint32_t last_rc_fps_den;
+ 
+     /* Session parameters object, initialized by each codec independently
+      * and set here. */
+--- a/third_party/ffmpeg/libavcodec/vulkan_encode.c
++++ b/third_party/ffmpeg/libavcodec/vulkan_encode.c
+@@ -444,6 +444,24 @@
+     if (!ctx->session_reset) {
+         vk->CmdControlVideoCodingKHR(cmd_buf, &encode_ctrl);
+         ctx->session_reset++;
++        ctx->last_rc_avg_bitrate = rc_layer.averageBitrate;
++        ctx->last_rc_max_bitrate = rc_layer.maxBitrate;
++        ctx->last_rc_fps_num     = rc_layer.frameRateNumerator;
++        ctx->last_rc_fps_den     = rc_layer.frameRateDenominator;
++    } else if (rc_layer.averageBitrate != ctx->last_rc_avg_bitrate ||
++               rc_layer.maxBitrate != ctx->last_rc_max_bitrate ||
++               rc_layer.frameRateNumerator != ctx->last_rc_fps_num ||
++               rc_layer.frameRateDenominator != ctx->last_rc_fps_den) {
++        VkVideoCodingControlInfoKHR rc_ctrl = {
++            .sType = VK_STRUCTURE_TYPE_VIDEO_CODING_CONTROL_INFO_KHR,
++            .pNext = &rc_info,
++            .flags = VK_VIDEO_CODING_CONTROL_ENCODE_RATE_CONTROL_BIT_KHR,
++        };
++        vk->CmdControlVideoCodingKHR(cmd_buf, &rc_ctrl);
++        ctx->last_rc_avg_bitrate = rc_layer.averageBitrate;
++        ctx->last_rc_max_bitrate = rc_layer.maxBitrate;
++        ctx->last_rc_fps_num     = rc_layer.frameRateNumerator;
++        ctx->last_rc_fps_den     = rc_layer.frameRateDenominator;
+     }
+ 
+     /* Encode */

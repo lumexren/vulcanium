@@ -213,7 +213,7 @@
 +    PendingOutput& operator=(PendingOutput&&);
 +    ~PendingOutput();
 +
-+    std::vector<uint8_t> data;
++    raw_ptr<AVPacket> packet = nullptr;
 +    bool key_frame = false;
 +    base::TimeDelta timestamp;
 +  };
@@ -260,7 +260,7 @@
 +#endif  // MEDIA_GPU_VULKAN_VULKAN_VIDEO_ENCODE_ACCELERATOR_H_
 --- /dev/null
 +++ b/media/gpu/vulkan/vulkan_video_encode_accelerator.cc
-@@ -0,0 +1,1687 @@
+@@ -0,0 +1,1710 @@
 +// Copyright 2026 The Vulcanium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -473,7 +473,6 @@
 +bool CopyDmabufToVkFrame(
 +    AVVulkanDeviceContext* vk_dev,
 +    const VkCopyInfo& info,
-+    base::flat_map<std::pair<uint64_t, bool>, bool>& import_modifier_cache,
 +    VkCommandPool cmd_pool,
 +    VkCommandBuffer cb,
 +    VkFence fence,
@@ -530,11 +529,12 @@
 +  const VkImageCreateFlags img_flags =
 +      disjoint ? VK_IMAGE_CREATE_DISJOINT_BIT : 0u;
 +  if (p.vkGetPhysicalDeviceImageFormatProperties2 && vk_dev->phys_dev) {
-+    const auto cache_key = std::make_pair(handle.modifier, disjoint);
-+    auto cache_it = import_modifier_cache.find(cache_key);
++    auto* vvd = VulkanVideoDevice::GetInstance();
++    std::optional<bool> cached =
++        vvd->LookupEncodeImportModifier(handle.modifier, disjoint);
 +    bool importable = false;
-+    if (cache_it != import_modifier_cache.end()) {
-+      importable = cache_it->second;
++    if (cached.has_value()) {
++      importable = *cached;
 +    } else {
 +      VkPhysicalDeviceImageDrmFormatModifierInfoEXT mod_info{
 +          .sType =
@@ -570,7 +570,7 @@
 +          (fmt_res == VK_SUCCESS) &&
 +          ((ext_props.externalMemoryProperties.externalMemoryFeatures &
 +            VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) != 0);
-+      import_modifier_cache.emplace(cache_key, importable);
++      vvd->CacheEncodeImportModifier(handle.modifier, disjoint, importable);
 +      if (!importable) {
 +        static bool logged_fmt_reject = false;
 +        if (!logged_fmt_reject) {
@@ -1113,7 +1113,6 @@
 +struct VulkanEncodeCopyState {
 +  std::array<EncodeCopySlot, kEncodeCopyRingSize> slots;
 +  size_t next_slot = 0;
-+  base::flat_map<std::pair<uint64_t, bool>, bool> import_modifier_cache;
 +};
 +
 +VulkanVideoEncodeAccelerator::OutputBuffer::OutputBuffer(
@@ -1131,12 +1130,27 @@
 +VulkanVideoEncodeAccelerator::OutputBuffer::~OutputBuffer() = default;
 +
 +VulkanVideoEncodeAccelerator::PendingOutput::PendingOutput() = default;
-+VulkanVideoEncodeAccelerator::PendingOutput::PendingOutput(PendingOutput&&) =
-+    default;
++VulkanVideoEncodeAccelerator::PendingOutput::PendingOutput(PendingOutput&& other)
++    : packet(std::exchange(other.packet, nullptr)),
++      key_frame(other.key_frame),
++      timestamp(other.timestamp) {}
 +VulkanVideoEncodeAccelerator::PendingOutput&
-+VulkanVideoEncodeAccelerator::PendingOutput::operator=(PendingOutput&&) =
-+    default;
-+VulkanVideoEncodeAccelerator::PendingOutput::~PendingOutput() = default;
++VulkanVideoEncodeAccelerator::PendingOutput::operator=(PendingOutput&& other) {
++  if (this != &other) {
++    AVPacket* pkt = packet.get();
++    packet = nullptr;
++    av_packet_free(&pkt);
++    packet = std::exchange(other.packet, nullptr);
++    key_frame = other.key_frame;
++    timestamp = other.timestamp;
++  }
++  return *this;
++}
++VulkanVideoEncodeAccelerator::PendingOutput::~PendingOutput() {
++  AVPacket* pkt = packet.get();
++  packet = nullptr;
++  av_packet_free(&pkt);
++}
 +
 +VulkanVideoEncodeAccelerator::VulkanVideoEncodeAccelerator() = default;
 +
@@ -1418,9 +1432,8 @@
 +
 +  VkImage out_img = VK_NULL_HANDLE;
 +  VkDeviceMemory out_mem[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
-+  if (!CopyDmabufToVkFrame(vk_dev, *copy_info, copy_state_->import_modifier_cache,
-+                           slot.cmd_pool, slot.cmd_buf, slot.fence,
-+                           pixmap_handle, frame->coded_size(),
++  if (!CopyDmabufToVkFrame(vk_dev, *copy_info, slot.cmd_pool, slot.cmd_buf,
++                           slot.fence, pixmap_handle, frame->coded_size(),
 +                           frame->visible_rect(), codec_context_->width,
 +                           codec_context_->height, hw_frame, &out_img,
 +                           out_mem)) {
@@ -1704,12 +1717,19 @@
 +      continue;
 +    }
 +
++    AVPacket* pkt = av_packet_alloc();
++    if (!pkt) {
++      av_packet_unref(reusable_packet_);
++      has_error_ = true;
++      client_->NotifyErrorStatus(EncoderStatus::Codes::kEncoderFailedEncode);
++      break;
++    }
++    av_packet_move_ref(pkt, reusable_packet_);
 +    PendingOutput out;
-+    out.data.assign(reusable_packet_->data, reusable_packet_->data + pkt_size);
++    out.packet = pkt;
 +    out.key_frame = key_frame;
 +    out.timestamp = timestamp;
 +    pending_outputs_.push_back(std::move(out));
-+    av_packet_unref(reusable_packet_);
 +  }
 +}
 +
@@ -1743,9 +1763,11 @@
 +    OutputBuffer dst = std::move(available_bitstream_buffers_.front());
 +    available_bitstream_buffers_.pop_front();
 +
-+    if (out.data.size() > dst.size) {
++    const size_t out_size =
++        out.packet ? base::checked_cast<size_t>(out.packet->size) : 0;
++    if (out_size > dst.size) {
 +      LOG(ERROR) << "VulkanVideoEncodeAccelerator: encoded packet ("
-+                 << out.data.size() << ") exceeds bitstream buffer ("
++                 << out_size << ") exceeds bitstream buffer ("
 +                 << dst.size << ")";
 +      has_error_ = true;
 +      CompletePendingFlushIfReady();
@@ -1753,9 +1775,10 @@
 +      return;
 +    }
 +
-+    std::memcpy(dst.mapping.memory(), out.data.data(), out.data.size());
-+    BitstreamBufferMetadata metadata(out.data.size(), out.key_frame,
-+                                     out.timestamp);
++    if (out_size > 0) {
++      std::memcpy(dst.mapping.memory(), out.packet->data, out_size);
++    }
++    BitstreamBufferMetadata metadata(out_size, out.key_frame, out.timestamp);
 +    client_->BitstreamBufferReady(dst.id, metadata);
 +    if (has_error_ || !initialized_ || !codec_context_) {
 +      break;
