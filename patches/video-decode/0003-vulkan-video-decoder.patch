@@ -25,7 +25,7 @@
  
 --- /dev/null
 +++ b/media/gpu/vulkan/vulkan_video_device.h
-@@ -0,0 +1,197 @@
+@@ -0,0 +1,202 @@
 +// Copyright 2026 The Vulcanium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -35,6 +35,7 @@
 +
 +#include <vulkan/vulkan.h>
 +
++#include <atomic>
 +#include <cstdint>
 +#include <memory>
 +#include <vector>
@@ -187,6 +188,8 @@
 +  uint64_t pending_unallocated_vram_bytes_ = 0;
 +
 +  base::Lock fence_io_lock_;
++  std::atomic<bool> fence_io_ready_{false};
++  scoped_refptr<base::SequencedTaskRunner> fence_io_runner_;
 +  std::unique_ptr<base::Thread> fence_io_thread_;
 +};
 +
@@ -197,9 +200,11 @@
 +                                             VkFence* fence_out,
 +                                             bool export_sync_fd = false);
 +
-+MEDIA_GPU_EXPORT base::ScopedFD ExportFenceSyncFd(AVVulkanDeviceContext* vk_dev,
-+                                                  const VkCopyProcs& procs,
-+                                                  VkFence fence);
++MEDIA_GPU_EXPORT base::ScopedFD ExportFenceSyncFd(
++    AVVulkanDeviceContext* vk_dev,
++    const VkCopyProcs& procs,
++    VkFence fence,
++    bool* already_signaled_out = nullptr);
 +
 +MEDIA_GPU_EXPORT void DestroyCopyCmdResources(AVVulkanDeviceContext* vk_dev,
 +                                              const VkCopyProcs& procs,
@@ -225,7 +230,7 @@
 +#endif  // MEDIA_GPU_VULKAN_VULKAN_VIDEO_DEVICE_H_
 --- /dev/null
 +++ b/media/gpu/vulkan/vulkan_video_device.cc
-@@ -0,0 +1,1012 @@
+@@ -0,0 +1,1026 @@
 +// Copyright 2026 The Vulcanium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -1046,7 +1051,9 @@
 +    return;
 +  }
 +  scoped_refptr<base::SequencedTaskRunner> io_runner;
-+  {
++  if (fence_io_ready_.load(std::memory_order_acquire)) {
++    io_runner = fence_io_runner_;
++  } else {
 +    base::AutoLock lock(fence_io_lock_);
 +    if (!fence_io_thread_) {
 +      fence_io_thread_ = std::make_unique<base::Thread>("VulkanFenceIO");
@@ -1056,8 +1063,10 @@
 +      }
 +    }
 +    if (fence_io_thread_) {
-+      io_runner = fence_io_thread_->task_runner();
++      fence_io_runner_ = fence_io_thread_->task_runner();
++      io_runner = fence_io_runner_;
 +    }
++    fence_io_ready_.store(true, std::memory_order_release);
 +  }
 +  if (!io_runner) {
 +    reply_runner->PostTask(FROM_HERE, std::move(on_readable));
@@ -1109,8 +1118,7 @@
 +  const auto& p = info.procs;
 +  VkCommandPoolCreateInfo cpci{
 +      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
-+      .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT |
-+               VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
++      .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT,
 +      .queueFamilyIndex = info.copy_queue_family,
 +  };
 +  VkCommandPool pool = VK_NULL_HANDLE;
@@ -1163,7 +1171,11 @@
 +NO_SANITIZE("cfi") __attribute__((noinline))
 +base::ScopedFD ExportFenceSyncFd(AVVulkanDeviceContext* vk_dev,
 +                                 const VkCopyProcs& procs,
-+                                 VkFence fence) {
++                                 VkFence fence,
++                                 bool* already_signaled_out) {
++  if (already_signaled_out) {
++    *already_signaled_out = false;
++  }
 +  if (!vk_dev || !vk_dev->act_dev || fence == VK_NULL_HANDLE ||
 +      !procs.vkGetFenceFdKHR) {
 +    return base::ScopedFD();
@@ -1174,8 +1186,15 @@
 +      .handleType = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT,
 +  };
 +  int fd = -1;
-+  if (procs.vkGetFenceFdKHR(vk_dev->act_dev, &get_fd, &fd) != VK_SUCCESS ||
-+      fd < 0) {
++  if (procs.vkGetFenceFdKHR(vk_dev->act_dev, &get_fd, &fd) != VK_SUCCESS) {
++    return base::ScopedFD();
++  }
++  if (fd < 0) {
++    // Per VK_KHR_external_fence_fd, exporting SYNC_FD from an already-signaled
++    // fence resets the fence and may return fd == -1.
++    if (already_signaled_out) {
++      *already_signaled_out = true;
++    }
 +    return base::ScopedFD();
 +  }
 +  return base::ScopedFD(fd);
@@ -1376,7 +1395,7 @@
 +#endif  // MEDIA_GPU_VULKAN_VULKAN_VIDEO_DECODER_H_
 --- /dev/null
 +++ b/media/gpu/vulkan/vulkan_video_decoder.cc
-@@ -0,0 +1,2586 @@
+@@ -0,0 +1,2599 @@
 +// Copyright 2026 The Vulcanium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -2132,20 +2151,8 @@
 +    std::move(cleanup_cb).Run();
 +    return;
 +  }
-+  auto run_sync = base::BindOnce(
-+      [](scoped_refptr<GpuSlotSync> sync,
-+         scoped_refptr<SlotSyncState> state,
-+         base::OnceClosure cb) {
-+        sync->RunAfterGpuWork(state->GetReleaseSyncTokens(), std::move(cb));
-+      },
-+      std::move(gpu_slot_sync), std::move(sync_state),
-+      std::move(cleanup_cb));
-+  if (base::SequencedTaskRunner::HasCurrentDefault()) {
-+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
-+        FROM_HERE, std::move(run_sync));
-+    return;
-+  }
-+  std::move(run_sync).Run();
++  gpu_slot_sync->RunAfterGpuWork(sync_state->GetReleaseSyncTokens(),
++                                 std::move(cleanup_cb));
 +}
 +
 +NO_SANITIZE("cfi") __attribute__((noinline))
@@ -2643,6 +2650,13 @@
 +  if (!src_vk || src_vk->img[0] == VK_NULL_HANDLE) {
 +    return false;
 +  }
++  auto* hwfc = static_cast<AVVulkanFramesContext*>(frames_ctx->hwctx);
++  base::ScopedClosureRunner unlock_frame_runner;
++  if (hwfc && hwfc->lock_frame && hwfc->unlock_frame) {
++    hwfc->lock_frame(frames_ctx, src_vk);
++    unlock_frame_runner.ReplaceClosure(
++        base::BindOnce(hwfc->unlock_frame, frames_ctx, src_vk));
++  }
 +
 +  const auto& p = info.procs;
 +  const int w = hw_frame->width;
@@ -2886,6 +2900,7 @@
 +  VkCommandBuffer cmd_buf = VK_NULL_HANDLE;
 +  VkFence fence = VK_NULL_HANDLE;
 +  base::ScopedFD sync_fd;
++  bool fence_already_signaled = false;
 +  bool watch_armed = false;
 +  bool in_flight = false;
 +};
@@ -3070,6 +3085,9 @@
 +      config_.coded_size() == config.coded_size() &&
 +      config_.extra_data() == config.extra_data()) {
 +    DiscardPendingEmits();
++    if (frame_converter_) {
++      frame_converter_->AbortPendingFrames();
++    }
 +    avcodec_flush_buffers(codec_context_.get());
 +    config_ = config;
 +    output_cb_ = output_cb;
@@ -3349,7 +3367,9 @@
 +
 +  PendingGpuEmit& front = copy_state_->pending_emits.front();
 +  DecodeCopyCmd& cmd = copy_state_->cmds[front.cmd_idx];
-+  if (cmd.sync_fd.is_valid()) {
++  if (cmd.fence_already_signaled) {
++    ++zero_wait_emits_;
++  } else if (cmd.sync_fd.is_valid()) {
 +    if (!IsSyncFdSignaled(cmd.sync_fd.get())) {
 +      if (!wait_if_busy) {
 +        return false;
@@ -3377,6 +3397,7 @@
 +  const bool is_pooled = front.is_pooled;
 +  copy_state_->pending_emits.pop_front();
 +  cmd.sync_fd.reset();
++  cmd.fence_already_signaled = false;
 +  cmd.watch_armed = false;
 +  cmd.in_flight = false;
 +  consecutive_busy_polls_ = 0;
@@ -3582,14 +3603,14 @@
 +  scoped_refptr<SlotSyncState> emit_sync_state;
 +  bool is_pooled = false;
 +  if (chosen) {
-+    if (!SubmitCopyVkFrameToVkImage(vk_dev, *copy_info, cmd.cmd_pool,
-+                                    cmd.cmd_buf, cmd.fence, hw_frame,
-+                                    chosen->img)) {
-+      return false;
-+    }
 +    auto wrapped =
 +        chosen->origin_frame->CreateWrappingFrame(visible_rect, natural_size);
 +    if (!wrapped) {
++      return false;
++    }
++    if (!SubmitCopyVkFrameToVkImage(vk_dev, *copy_info, cmd.cmd_pool,
++                                    cmd.cmd_buf, cmd.fence, hw_frame,
++                                    chosen->img)) {
 +      return false;
 +    }
 +    wrapped->set_timestamp(pts);
@@ -3626,9 +3647,12 @@
 +    is_pooled = false;
 +  }
 +
-+  cmd.sync_fd = copy_info->has_sync_fd_fence
-+                    ? ExportFenceSyncFd(vk_dev, copy_info->procs, cmd.fence)
-+                    : base::ScopedFD();
++  cmd.fence_already_signaled = false;
++  cmd.sync_fd =
++      copy_info->has_sync_fd_fence
++          ? ExportFenceSyncFd(vk_dev, copy_info->procs, cmd.fence,
++                              &cmd.fence_already_signaled)
++          : base::ScopedFD();
 +  cmd.watch_armed = false;
 +  cmd.in_flight = true;
 +  copy_state_->next_cmd = (cmd_idx + 1) % kDecodeCopyRingSize;
@@ -3655,8 +3679,16 @@
 +  for (auto& slot : copy_state_->slots) {
 +    if (slot.token == token) {
 +      slot.in_use = false;
-+      return;
++      break;
 +    }
++  }
++  if (copy_state_->pending_emits.empty() && !copy_state_->slots.empty() &&
++      std::none_of(copy_state_->slots.begin(), copy_state_->slots.end(),
++                   [](const OutputSlot& s) { return s.in_use; })) {
++    idle_slot_trim_timer_.Start(
++        FROM_HERE, base::Seconds(5),
++        base::BindOnce(&VulkanVideoDecoder::ReleaseIdleOutputSlots,
++                       base::Unretained(this), 0));
 +  }
 +}
 +
@@ -4000,12 +4032,26 @@
  
  namespace media {
  
-@@ -167,6 +170,16 @@
+@@ -166,6 +169,30 @@
++ private:
++  bool ShouldUseVulkanVideoDecode() const {
++#if BUILDFLAG(ENABLE_VULKAN)
++    if (!base::FeatureList::IsEnabled(kVulkanVideoDecode)) {
++      return false;
++    }
++    static const bool has_vulkan_decode =
++        !VulkanVideoDecoder::GetSupportedConfigs().empty();
++    return has_vulkan_decode;
++#else
++    return false;
++#endif
++  }
++
   protected:
    std::unique_ptr<VideoDecoder> CreatePlatformVideoDecoder(
        VideoDecoderTraits& traits) final {
 +#if BUILDFLAG(ENABLE_VULKAN)
-+    if (base::FeatureList::IsEnabled(kVulkanVideoDecode)) {
++    if (ShouldUseVulkanVideoDecode()) {
 +      return std::make_unique<VulkanVideoDecoder>(
 +          traits.media_log->Clone(),
 +          MailboxVideoFrameConverter::Create(
@@ -4017,12 +4063,12 @@
      const auto decoder_type =
          GetActualPlatformDecoderImplementation(gpu_preferences_, gpu_info_);
      // The browser process guarantees this CHECK.
-@@ -204,6 +217,12 @@
+@@ -204,6 +231,12 @@
        mojo::PendingRemote<mojom::VideoDecoder> oop_video_decoder,
        base::OnceCallback<void(mojo::PendingRemote<mojom::VideoDecoder>)> cb)
        final {
 +#if BUILDFLAG(ENABLE_VULKAN)
-+    if (base::FeatureList::IsEnabled(kVulkanVideoDecode)) {
++    if (ShouldUseVulkanVideoDecode()) {
 +      std::move(cb).Run(std::move(oop_video_decoder));
 +      return;
 +    }
@@ -4030,24 +4076,24 @@
      switch (
          GetActualPlatformDecoderImplementation(gpu_preferences_, gpu_info_)) {
        case VideoDecoderType::kOutOfProcess:
-@@ -219,6 +238,11 @@
+@@ -219,6 +252,11 @@
  
    std::optional<SupportedVideoDecoderConfigs>
    GetPlatformSupportedVideoDecoderConfigs() final {
 +#if BUILDFLAG(ENABLE_VULKAN)
-+    if (base::FeatureList::IsEnabled(kVulkanVideoDecode)) {
++    if (ShouldUseVulkanVideoDecode()) {
 +      return VulkanVideoDecoder::GetSupportedConfigs();
 +    }
 +#endif
      VideoDecoderType decoder_implementation =
          GetActualPlatformDecoderImplementation(gpu_preferences_, gpu_info_);
      base::UmaHistogramEnumeration("Media.VaapiLinux.SupportedVideoDecoder",
-@@ -235,6 +259,11 @@
+@@ -235,6 +273,11 @@
    }
  
    VideoDecoderType GetPlatformDecoderImplementationType() final {
 +#if BUILDFLAG(ENABLE_VULKAN)
-+    if (base::FeatureList::IsEnabled(kVulkanVideoDecode)) {
++    if (ShouldUseVulkanVideoDecode()) {
 +      return VideoDecoderType::kVulkan;
 +    }
 +#endif
