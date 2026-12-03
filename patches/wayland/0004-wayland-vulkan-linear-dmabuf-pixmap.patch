@@ -40,7 +40,16 @@
  
 --- a/ui/ozone/platform/wayland/gpu/gbm_pixmap_wayland.cc
 +++ b/ui/ozone/platform/wayland/gpu/gbm_pixmap_wayland.cc
-@@ -27,6 +27,12 @@
+@@ -8,7 +8,8 @@
+ #include <drm_fourcc.h>
+ #include <gbm.h>
+ #include <xf86drmMode.h>
+ 
++#include <atomic>
+ #include <memory>
+ 
+ #include "base/containers/flat_set.h"
+@@ -27,6 +28,12 @@
  #include "ui/ozone/platform/wayland/gpu/wayland_buffer_manager_gpu.h"
  #include "ui/ozone/public/native_pixmap_usage_utils.h"
  #include "ui/ozone/public/ozone_platform.h"
@@ -53,7 +62,7 @@
  
  namespace ui {
  
-@@ -154,27 +160,195 @@
+@@ -154,27 +155,194 @@
    return true;
  }
  
@@ -180,9 +189,8 @@
 +    return false;
 +  }
 +
-+  static bool logged_vk_pixmap = false;
-+  if (!logged_vk_pixmap) {
-+    logged_vk_pixmap = true;
++  static std::atomic<bool> logged_vk_pixmap{false};
++  if (!logged_vk_pixmap.exchange(true, std::memory_order_relaxed)) {
 +    VLOG(1) << "GbmPixmapWayland::InitializeVulkanBuffer selected modifier=0x"
 +            << std::hex << handle->modifier << std::dec
 +            << " planes=" << handle->planes.size();

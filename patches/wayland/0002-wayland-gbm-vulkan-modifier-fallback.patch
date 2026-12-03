@@ -1,6 +1,6 @@
 --- a/ui/ozone/platform/wayland/gpu/gbm_pixmap_wayland.cc
 +++ b/ui/ozone/platform/wayland/gpu/gbm_pixmap_wayland.cc
-@@ -86,7 +86,22 @@
+@@ -86,7 +86,24 @@
      // rendering, while wlroots would announce MOD_LINEAR and MOD_INVALID).
      // In such cases gbm_bo allocation may fail, where we should fallback to
      // creation without modifiers, and leave the choices to driver.
@@ -9,8 +9,10 @@
 +    // back to linear when usage permits tiling and the compositor allows it.
 +    const bool require_linear =
 +        (gbm_flags & (GBM_BO_USE_LINEAR | GBM_BO_USE_FRONT_RENDERING)) != 0;
++    bool tried_implicit = false;
 +    if (!gbm_bo_ && !require_linear &&
 +        buffer_manager_->AllowsImplicitModifierForFormat(format)) {
++      tried_implicit = true;
 +      gbm_bo_ = gbm_device->CreateBuffer(fourcc_format, size, gbm_flags);
 +    }
 +    if (!gbm_bo_) {
@@ -18,13 +20,13 @@
 +      gbm_bo_ = gbm_device->CreateBufferWithModifiers(
 +          fourcc_format, size, gbm_flags, linear_mod);
 +    }
-+    if (!gbm_bo_) {
++    if (!gbm_bo_ && !tried_implicit) {
 +      // Final fallback to implicit modifier creation so Wayland + Vulkan
 +      // doesn't lose the swapchain and render a black screen.
        gbm_bo_ = gbm_device->CreateBuffer(fourcc_format, size, gbm_flags);
      }
    }
-@@ -269,9 +284,18 @@
+@@ -269,10 +284,19 @@
    // The wl_buffer must be destroyed once this pixmap is destroyed.
    created_wl_buffer_ = true;
  

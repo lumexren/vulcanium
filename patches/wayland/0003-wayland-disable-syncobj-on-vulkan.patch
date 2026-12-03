@@ -14,7 +14,7 @@
  #include "base/strings/string_util.h"
  #include "base/system/sys_info.h"
  #include "base/trace_event/trace_event.h"
-@@ -98,6 +102,57 @@
+@@ -98,6 +102,63 @@
  constexpr uint32_t kMaxWpContentTypeVersion = 1;
  constexpr uint32_t kMaxFixesVersion = 2;
  
@@ -49,19 +49,25 @@
 +      return true;
 +    }
 +  }
++  if (cmd && cmd->HasSwitch("enable-skia-graphite")) {
++    return true;
++  }
 +  if (const auto* fl = base::FeatureList::GetInstance()) {
 +    return fl->IsFeatureOverriddenFromCommandLine(
 +               "Vulkan", base::FeatureList::OVERRIDE_ENABLE_FEATURE) ||
 +           fl->IsFeatureOverriddenFromCommandLine(
 +               "DefaultANGLEVulkan",
-+               base::FeatureList::OVERRIDE_ENABLE_FEATURE);
++               base::FeatureList::OVERRIDE_ENABLE_FEATURE) ||
++           fl->IsFeatureOverriddenFromCommandLine(
++               "SkiaGraphite", base::FeatureList::OVERRIDE_ENABLE_FEATURE);
 +  }
 +  if (cmd) {
 +    for (std::string_view tok : base::SplitStringPiece(
 +             cmd->GetSwitchValueASCII("enable-features"), ",",
 +             base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
 +      std::string_view feat_name = tok.substr(0, tok.find_first_of(":<"));
-+      if (feat_name == "Vulkan" || feat_name == "DefaultANGLEVulkan") {
++      if (feat_name == "Vulkan" || feat_name == "DefaultANGLEVulkan" ||
++          feat_name == "SkiaGraphite") {
 +        return true;
 +      }
 +    }
