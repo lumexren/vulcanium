@@ -25,7 +25,7 @@
  
 --- /dev/null
 +++ b/media/gpu/vulkan/vulkan_video_device.h
-@@ -0,0 +1,214 @@
+@@ -0,0 +1,220 @@
 +// Copyright 2026 The Vulcanium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -39,6 +39,7 @@
 +#include <cstdint>
 +#include <memory>
 +#include <optional>
++#include <tuple>
 +#include <utility>
 +#include <vector>
 +
@@ -141,7 +142,9 @@
 +  CodecCapability decode_av1_10bit;
 +  CodecCapability encode_h264;
 +  CodecCapability encode_hevc;
++  CodecCapability encode_hevc_10bit;
 +  CodecCapability encode_av1;
++  CodecCapability encode_av1_10bit;
 +};
 +
 +struct VulkanVramBudget {
@@ -173,9 +176,11 @@
 +                           scoped_refptr<base::SequencedTaskRunner> reply_runner,
 +                           base::OnceClosure on_readable);
 +  std::optional<bool> LookupEncodeImportModifier(uint64_t modifier,
-+                                                 bool disjoint);
++                                                 bool disjoint,
++                                                 uint32_t vk_format);
 +  void CacheEncodeImportModifier(uint64_t modifier,
 +                                 bool disjoint,
++                                 uint32_t vk_format,
 +                                 bool supported);
 +
 + private:
@@ -202,7 +207,8 @@
 +  std::unique_ptr<base::Thread> fence_io_thread_;
 +
 +  base::Lock encode_mod_cache_lock_;
-+  base::flat_map<std::pair<uint64_t, bool>, bool> encode_import_modifier_cache_;
++  base::flat_map<std::tuple<uint64_t, bool, uint32_t>, bool>
++      encode_import_modifier_cache_;
 +};
 +
 +MEDIA_GPU_EXPORT bool CreateCopyCmdResources(AVVulkanDeviceContext* vk_dev,
@@ -242,7 +248,7 @@
 +#endif  // MEDIA_GPU_VULKAN_VULKAN_VIDEO_DEVICE_H_
 --- /dev/null
 +++ b/media/gpu/vulkan/vulkan_video_device.cc
-@@ -0,0 +1,1045 @@
+@@ -0,0 +1,1079 @@
 +// Copyright 2026 The Vulcanium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -255,6 +261,7 @@
 +#include <cstdlib>
 +#include <ios>
 +#include <string_view>
++#include <tuple>
 +#include <vector>
 +
 +#include "base/compiler_specific.h"
@@ -781,6 +788,21 @@
 +      caps->encode_hevc = QueryProfileCap(
 +          vk_dev, procs, VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR, &p,
 +          &enc_caps);
++
++      VkVideoEncodeH265ProfileInfoKHR p10{
++          .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_PROFILE_INFO_KHR,
++          .stdProfileIdc = STD_VIDEO_H265_PROFILE_IDC_MAIN_10,
++      };
++      VkVideoEncodeH265CapabilitiesKHR h265_caps10{
++          .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_CAPABILITIES_KHR,
++      };
++      VkVideoEncodeCapabilitiesKHR enc_caps10{
++          .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR,
++          .pNext = &h265_caps10,
++      };
++      caps->encode_hevc_10bit = QueryProfileCap(
++          vk_dev, procs, VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR, &p10,
++          &enc_caps10, VK_VIDEO_COMPONENT_BIT_DEPTH_10_BIT_KHR);
 +    }
 +    if (has_ext(VK_KHR_VIDEO_ENCODE_AV1_EXTENSION_NAME)) {
 +      VkVideoEncodeAV1ProfileInfoKHR p{
@@ -797,6 +819,17 @@
 +      caps->encode_av1 = QueryProfileCap(
 +          vk_dev, procs, VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR, &p,
 +          &enc_caps);
++
++      VkVideoEncodeAV1CapabilitiesKHR av1_caps10{
++          .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_CAPABILITIES_KHR,
++      };
++      VkVideoEncodeCapabilitiesKHR enc_caps10{
++          .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR,
++          .pNext = &av1_caps10,
++      };
++      caps->encode_av1_10bit = QueryProfileCap(
++          vk_dev, procs, VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR, &p,
++          &enc_caps10, VK_VIDEO_COMPONENT_BIT_DEPTH_10_BIT_KHR);
 +    }
 +  }
 +
@@ -819,8 +852,12 @@
 +          << caps->encode_h264.max_size.ToString()
 +          << ", hevc=" << caps->encode_hevc.supported << " "
 +          << caps->encode_hevc.max_size.ToString()
++          << ", hevc10=" << caps->encode_hevc_10bit.supported << " "
++          << caps->encode_hevc_10bit.max_size.ToString()
 +          << ", av1=" << caps->encode_av1.supported << " "
-+          << caps->encode_av1.max_size.ToString() << ")"
++          << caps->encode_av1.max_size.ToString()
++          << ", av1_10=" << caps->encode_av1_10bit.supported << " "
++          << caps->encode_av1_10bit.max_size.ToString() << ")"
 +          << " has_memory_budget="
 +          << (has_memory_budget_out ? *has_memory_budget_out : false);
 +}
@@ -1119,9 +1156,11 @@
 +
 +std::optional<bool> VulkanVideoDevice::LookupEncodeImportModifier(
 +    uint64_t modifier,
-+    bool disjoint) {
++    bool disjoint,
++    uint32_t vk_format) {
 +  base::AutoLock lock(encode_mod_cache_lock_);
-+  auto it = encode_import_modifier_cache_.find(std::make_pair(modifier, disjoint));
++  auto it = encode_import_modifier_cache_.find(
++      std::make_tuple(modifier, disjoint, vk_format));
 +  if (it == encode_import_modifier_cache_.end()) {
 +    return std::nullopt;
 +  }
@@ -1130,10 +1169,11 @@
 +
 +void VulkanVideoDevice::CacheEncodeImportModifier(uint64_t modifier,
 +                                                  bool disjoint,
++                                                  uint32_t vk_format,
 +                                                  bool supported) {
 +  base::AutoLock lock(encode_mod_cache_lock_);
-+  encode_import_modifier_cache_.emplace(std::make_pair(modifier, disjoint),
-+                                        supported);
++  encode_import_modifier_cache_.emplace(
++      std::make_tuple(modifier, disjoint, vk_format), supported);
 +}
 +
 +NO_SANITIZE("cfi") __attribute__((noinline))

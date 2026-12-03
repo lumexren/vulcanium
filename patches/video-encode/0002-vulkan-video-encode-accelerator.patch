@@ -260,7 +260,7 @@
 +#endif  // MEDIA_GPU_VULKAN_VULKAN_VIDEO_ENCODE_ACCELERATOR_H_
 --- /dev/null
 +++ b/media/gpu/vulkan/vulkan_video_encode_accelerator.cc
-@@ -0,0 +1,1710 @@
+@@ -0,0 +1,1801 @@
 +// Copyright 2026 The Vulcanium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -292,6 +292,7 @@
 +#include "media/gpu/vulkan/vulkan_video_device.h"
 +#include "media/video/video_encoder_info.h"
 +#include "third_party/libyuv/include/libyuv/convert.h"
++#include "third_party/libyuv/include/libyuv/convert_from_argb.h"
 +#include "third_party/libyuv/include/libyuv/planar_functions.h"
 +#include "ui/gfx/gpu_memory_buffer_handle.h"
 +#include "ui/gfx/native_pixmap_handle.h"
@@ -334,6 +335,8 @@
 +      return AV_PROFILE_H264_HIGH;
 +    case HEVCPROFILE_MAIN:
 +      return AV_PROFILE_HEVC_MAIN;
++    case HEVCPROFILE_MAIN10:
++      return AV_PROFILE_HEVC_MAIN_10;
 +    case AV1PROFILE_PROFILE_MAIN:
 +      return AV_PROFILE_AV1_MAIN;
 +    default:
@@ -357,7 +360,9 @@
 +  }
 +}
 +
-+bool ValidateEncodeSize(VideoCodecProfile profile, const gfx::Size& size) {
++bool ValidateEncodeSize(VideoCodecProfile profile,
++                        const gfx::Size& size,
++                        bool is_10bit = false) {
 +  if (size.IsEmpty()) {
 +    return false;
 +  }
@@ -365,10 +370,12 @@
 +  const CodecCapability* cap = nullptr;
 +  if (profile >= H264PROFILE_MIN && profile <= H264PROFILE_MAX) {
 +    cap = &caps.encode_h264;
++  } else if (profile == HEVCPROFILE_MAIN10) {
++    cap = &caps.encode_hevc_10bit;
 +  } else if (profile >= HEVCPROFILE_MIN && profile <= HEVCPROFILE_MAX) {
-+    cap = &caps.encode_hevc;
++    cap = is_10bit ? &caps.encode_hevc_10bit : &caps.encode_hevc;
 +  } else if (profile >= AV1PROFILE_MIN && profile <= AV1PROFILE_MAX) {
-+    cap = &caps.encode_av1;
++    cap = is_10bit ? &caps.encode_av1_10bit : &caps.encode_av1;
 +  }
 +  if (!cap || !cap->supported) {
 +    return false;
@@ -481,6 +488,7 @@
 +    const gfx::Rect& visible_rect,
 +    int enc_w,
 +    int enc_h,
++    VkFormat src_vk_format,
 +    AVFrame* dst_hw_frame,
 +    VkImage* out_src_img,
 +    VkDeviceMemory out_src_mem[2]) {
@@ -530,8 +538,8 @@
 +      disjoint ? VK_IMAGE_CREATE_DISJOINT_BIT : 0u;
 +  if (p.vkGetPhysicalDeviceImageFormatProperties2 && vk_dev->phys_dev) {
 +    auto* vvd = VulkanVideoDevice::GetInstance();
-+    std::optional<bool> cached =
-+        vvd->LookupEncodeImportModifier(handle.modifier, disjoint);
++    std::optional<bool> cached = vvd->LookupEncodeImportModifier(
++        handle.modifier, disjoint, static_cast<uint32_t>(src_vk_format));
 +    bool importable = false;
 +    if (cached.has_value()) {
 +      importable = *cached;
@@ -551,7 +559,7 @@
 +      VkPhysicalDeviceImageFormatInfo2 fmt_info{
 +          .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
 +          .pNext = &ext_fmt_info,
-+          .format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
++          .format = src_vk_format,
 +          .type = VK_IMAGE_TYPE_2D,
 +          .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
 +          .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
@@ -570,7 +578,9 @@
 +          (fmt_res == VK_SUCCESS) &&
 +          ((ext_props.externalMemoryProperties.externalMemoryFeatures &
 +            VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) != 0);
-+      vvd->CacheEncodeImportModifier(handle.modifier, disjoint, importable);
++      vvd->CacheEncodeImportModifier(handle.modifier, disjoint,
++                                     static_cast<uint32_t>(src_vk_format),
++                                     importable);
 +      if (!importable) {
 +        static bool logged_fmt_reject = false;
 +        if (!logged_fmt_reject) {
@@ -617,7 +627,7 @@
 +      .pNext = &ext_ci,
 +      .flags = img_flags,
 +      .imageType = VK_IMAGE_TYPE_2D,
-+      .format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
++      .format = src_vk_format,
 +      .extent = {static_cast<uint32_t>(coded_size.width()),
 +                 static_cast<uint32_t>(coded_size.height()), 1},
 +      .mipLevels = 1,
@@ -1191,6 +1201,10 @@
 +  if (caps.encode_hevc.supported && avcodec_find_encoder_by_name("hevc_vulkan")) {
 +    add_profile(HEVCPROFILE_MAIN, caps.encode_hevc);
 +  }
++  if (caps.encode_hevc_10bit.supported &&
++      avcodec_find_encoder_by_name("hevc_vulkan")) {
++    add_profile(HEVCPROFILE_MAIN10, caps.encode_hevc_10bit);
++  }
 +  if (caps.encode_av1.supported && avcodec_find_encoder_by_name("av1_vulkan")) {
 +    add_profile(AV1PROFILE_PROFILE_MAIN, caps.encode_av1);
 +  }
@@ -1211,9 +1225,14 @@
 +  }
 +
 +  if (config.input_format != PIXEL_FORMAT_NV12 &&
-+      config.input_format != PIXEL_FORMAT_I420) {
++      config.input_format != PIXEL_FORMAT_I420 &&
++      config.input_format != PIXEL_FORMAT_P010LE &&
++      config.input_format != PIXEL_FORMAT_ARGB &&
++      config.input_format != PIXEL_FORMAT_XRGB &&
++      config.input_format != PIXEL_FORMAT_ABGR &&
++      config.input_format != PIXEL_FORMAT_XBGR) {
 +    return {EncoderStatus::Codes::kUnsupportedFrameFormat,
-+            "VulkanVideoEncodeAccelerator only supports NV12 and I420 inputs"};
++            "VulkanVideoEncodeAccelerator unsupported input format"};
 +  }
 +
 +  if (!EncoderNameForProfile(config.output_profile)) {
@@ -1221,8 +1240,23 @@
 +            "Unsupported Vulkan encode profile"};
 +  }
 +
++  if (config.input_format == PIXEL_FORMAT_P010LE &&
++      config.output_profile != HEVCPROFILE_MAIN10 &&
++      config.output_profile != AV1PROFILE_PROFILE_MAIN) {
++    return {EncoderStatus::Codes::kUnsupportedFrameFormat,
++            "P010LE input requires HEVC Main10 or AV1 Main profile"};
++  }
++  if (config.output_profile == HEVCPROFILE_MAIN10 &&
++      config.input_format != PIXEL_FORMAT_P010LE) {
++    return {EncoderStatus::Codes::kUnsupportedFrameFormat,
++            "HEVC Main10 profile requires P010LE input"};
++  }
++
++  const bool is_10bit = (config.input_format == PIXEL_FORMAT_P010LE ||
++                         config.output_profile == HEVCPROFILE_MAIN10);
 +  if (config.input_visible_size.IsEmpty() ||
-+      !ValidateEncodeSize(config.output_profile, config.input_visible_size)) {
++      !ValidateEncodeSize(config.output_profile, config.input_visible_size,
++                          is_10bit)) {
 +    return {EncoderStatus::Codes::kEncoderUnsupportedConfig,
 +            "Unsupported Vulkan encode frame size"};
 +  }
@@ -1273,9 +1307,11 @@
 +  if (!frames_ref) {
 +    return false;
 +  }
++  const bool is_10bit = (config.input_format == PIXEL_FORMAT_P010LE ||
++                         config.output_profile == HEVCPROFILE_MAIN10);
 +  auto* frames_ctx = reinterpret_cast<AVHWFramesContext*>(frames_ref->data);
 +  frames_ctx->format = AV_PIX_FMT_VULKAN;
-+  frames_ctx->sw_format = AV_PIX_FMT_NV12;
++  frames_ctx->sw_format = is_10bit ? AV_PIX_FMT_P010 : AV_PIX_FMT_NV12;
 +  frames_ctx->width = std::max(64, config.input_visible_size.width());
 +  frames_ctx->height = std::max(64, config.input_visible_size.height());
 +  frames_ctx->initial_pool_size = 6;
@@ -1359,8 +1395,22 @@
 +bool VulkanVideoEncodeAccelerator::TryEncodeZeroCopyDmabuf(
 +    scoped_refptr<VideoFrame> frame,
 +    AVFrame* hw_frame) {
-+  if (!frame || frame->format() != PIXEL_FORMAT_NV12 || !hw_device_ctx_ ||
-+      !hw_frame) {
++  if (!frame || !hw_device_ctx_ || !hw_frame || !hw_frame->hw_frames_ctx) {
++    return false;
++  }
++  auto* hw_frames =
++      reinterpret_cast<AVHWFramesContext*>(hw_frame->hw_frames_ctx->data);
++  if (!hw_frames) {
++    return false;
++  }
++  VkFormat src_vk_format = VK_FORMAT_UNDEFINED;
++  if (frame->format() == PIXEL_FORMAT_NV12 &&
++      hw_frames->sw_format == AV_PIX_FMT_NV12) {
++    src_vk_format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
++  } else if (frame->format() == PIXEL_FORMAT_P010LE &&
++             hw_frames->sw_format == AV_PIX_FMT_P010) {
++    src_vk_format = VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
++  } else {
 +    return false;
 +  }
 +
@@ -1435,8 +1485,8 @@
 +  if (!CopyDmabufToVkFrame(vk_dev, *copy_info, slot.cmd_pool, slot.cmd_buf,
 +                           slot.fence, pixmap_handle, frame->coded_size(),
 +                           frame->visible_rect(), codec_context_->width,
-+                           codec_context_->height, hw_frame, &out_img,
-+                           out_mem)) {
++                           codec_context_->height, src_vk_format, hw_frame,
++                           &out_img, out_mem)) {
 +    return false;
 +  }
 +
@@ -1532,7 +1582,7 @@
 +      cpu_frame = ConvertToMemoryMappedFrame(std::move(cpu_frame));
 +    }
 +    if (!cpu_frame || !cpu_frame->HasDirectCpuAccess() ||
-+        !cpu_frame->visible_data(VideoFrame::Plane::kY)) {
++        !cpu_frame->visible_data(0)) {
 +      av_frame_unref(reusable_hw_frame_);
 +      has_error_ = true;
 +      client_->NotifyErrorStatus(
@@ -1551,15 +1601,24 @@
 +      }
 +    }
 +
++    auto* hw_frames =
++        reinterpret_cast<AVHWFramesContext*>(hw_frames_ctx_->data);
++    const AVPixelFormat target_sw_fmt =
++        hw_frames ? hw_frames->sw_format : AV_PIX_FMT_NV12;
++
 +    const int copy_w =
 +        std::min(codec_context_->width, cpu_frame->visible_rect().width());
 +    const int copy_h =
 +        std::min(codec_context_->height, cpu_frame->visible_rect().height());
 +
-+    if (cpu_frame->format() == PIXEL_FORMAT_NV12 &&
-+        copy_w == codec_context_->width && copy_h == codec_context_->height) {
++    const bool direct_nv12 = (cpu_frame->format() == PIXEL_FORMAT_NV12 &&
++                              target_sw_fmt == AV_PIX_FMT_NV12);
++    const bool direct_p010 = (cpu_frame->format() == PIXEL_FORMAT_P010LE &&
++                              target_sw_fmt == AV_PIX_FMT_P010);
++    if ((direct_nv12 || direct_p010) && copy_w == codec_context_->width &&
++        copy_h == codec_context_->height) {
 +      av_frame_unref(reusable_sw_frame_);
-+      reusable_sw_frame_->format = AV_PIX_FMT_NV12;
++      reusable_sw_frame_->format = target_sw_fmt;
 +      reusable_sw_frame_->width = copy_w;
 +      reusable_sw_frame_->height = copy_h;
 +      reusable_sw_frame_->data[0] =
@@ -1577,11 +1636,11 @@
 +      reusable_sw_frame_->linesize[1] = 0;
 +    } else {
 +      if (!reusable_sw_frame_->buf[0] ||
-+          reusable_sw_frame_->format != AV_PIX_FMT_NV12 ||
++          reusable_sw_frame_->format != target_sw_fmt ||
 +          reusable_sw_frame_->width != codec_context_->width ||
 +          reusable_sw_frame_->height != codec_context_->height) {
 +        av_frame_unref(reusable_sw_frame_);
-+        reusable_sw_frame_->format = AV_PIX_FMT_NV12;
++        reusable_sw_frame_->format = target_sw_fmt;
 +        reusable_sw_frame_->width = codec_context_->width;
 +        reusable_sw_frame_->height = codec_context_->height;
 +        err = av_frame_get_buffer(reusable_sw_frame_, 32);
@@ -1596,7 +1655,8 @@
 +        return;
 +      }
 +
-+      if (cpu_frame->format() == PIXEL_FORMAT_NV12) {
++      if (cpu_frame->format() == PIXEL_FORMAT_NV12 &&
++          target_sw_fmt == AV_PIX_FMT_NV12) {
 +        libyuv::NV12Copy(
 +            cpu_frame->visible_data(VideoFrame::Plane::kY),
 +            cpu_frame->stride(VideoFrame::Plane::kY),
@@ -1605,7 +1665,8 @@
 +            reusable_sw_frame_->data[0], reusable_sw_frame_->linesize[0],
 +            reusable_sw_frame_->data[1], reusable_sw_frame_->linesize[1],
 +            copy_w, copy_h);
-+      } else if (cpu_frame->format() == PIXEL_FORMAT_I420) {
++      } else if (cpu_frame->format() == PIXEL_FORMAT_I420 &&
++                 target_sw_fmt == AV_PIX_FMT_NV12) {
 +        libyuv::I420ToNV12(
 +            cpu_frame->visible_data(VideoFrame::Plane::kY),
 +            cpu_frame->stride(VideoFrame::Plane::kY),
@@ -1616,6 +1677,36 @@
 +            reusable_sw_frame_->data[0], reusable_sw_frame_->linesize[0],
 +            reusable_sw_frame_->data[1], reusable_sw_frame_->linesize[1],
 +            copy_w, copy_h);
++      } else if ((cpu_frame->format() == PIXEL_FORMAT_ARGB ||
++                  cpu_frame->format() == PIXEL_FORMAT_XRGB) &&
++                 target_sw_fmt == AV_PIX_FMT_NV12) {
++        libyuv::ARGBToNV12(
++            cpu_frame->visible_data(VideoFrame::Plane::kARGB),
++            cpu_frame->stride(VideoFrame::Plane::kARGB),
++            reusable_sw_frame_->data[0], reusable_sw_frame_->linesize[0],
++            reusable_sw_frame_->data[1], reusable_sw_frame_->linesize[1],
++            copy_w, copy_h);
++      } else if ((cpu_frame->format() == PIXEL_FORMAT_ABGR ||
++                  cpu_frame->format() == PIXEL_FORMAT_XBGR) &&
++                 target_sw_fmt == AV_PIX_FMT_NV12) {
++        libyuv::ABGRToNV12(
++            cpu_frame->visible_data(VideoFrame::Plane::kARGB),
++            cpu_frame->stride(VideoFrame::Plane::kARGB),
++            reusable_sw_frame_->data[0], reusable_sw_frame_->linesize[0],
++            reusable_sw_frame_->data[1], reusable_sw_frame_->linesize[1],
++            copy_w, copy_h);
++      } else if (cpu_frame->format() == PIXEL_FORMAT_P010LE &&
++                 target_sw_fmt == AV_PIX_FMT_P010) {
++        libyuv::CopyPlane(
++            cpu_frame->visible_data(VideoFrame::Plane::kY),
++            cpu_frame->stride(VideoFrame::Plane::kY),
++            reusable_sw_frame_->data[0], reusable_sw_frame_->linesize[0],
++            copy_w * 2, copy_h);
++        libyuv::CopyPlane(
++            cpu_frame->visible_data(VideoFrame::Plane::kUV),
++            cpu_frame->stride(VideoFrame::Plane::kUV),
++            reusable_sw_frame_->data[1], reusable_sw_frame_->linesize[1],
++            ((copy_w + 1) / 2) * 4, (copy_h + 1) / 2);
 +      } else {
 +        av_frame_unref(reusable_hw_frame_);
 +        has_error_ = true;
