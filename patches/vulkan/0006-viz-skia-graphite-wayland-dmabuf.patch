@@ -57,7 +57,7 @@
  #endif
 --- a/gpu/config/gpu_finch_features.cc
 +++ b/gpu/config/gpu_finch_features.cc
-@@ -436,7 +436,7 @@
+@@ -433,7 +433,7 @@
  
  // Whether to use PersistentCache for Skia Graphite's pipeline cache.
  BASE_FEATURE(kSkiaGraphiteUsePersistentCache,
@@ -66,6 +66,17 @@
               base::FEATURE_ENABLED_BY_DEFAULT
  #else
               base::FEATURE_DISABLED_BY_DEFAULT
+@@ -562,6 +562,10 @@
+ #elif BUILDFLAG(IS_CHROMEOS)
+   // Graphite on ChromeOS uses the Dawn Vulkan backend. Only enable Graphite
+   // if device would already be using Ganesh/Vulkan.
++  return IsUsingVulkan();
++#elif BUILDFLAG(IS_LINUX)
++  // Graphite on Linux uses the Dawn Vulkan backend. Only enable Graphite if
++  // device would already be using Ganesh/Vulkan.
+   return IsUsingVulkan();
+ #elif BUILDFLAG(IS_WIN) && defined(ARCH_CPU_ARM64)
+   // Graphite on Windows ARM requires further research.
 --- a/media/gpu/chromeos/mailbox_video_frame_converter.cc
 +++ b/media/gpu/chromeos/mailbox_video_frame_converter.cc
 @@ -4,6 +4,7 @@
