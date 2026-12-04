@@ -1,10 +1,23 @@
 --- a/components/viz/service/display_embedder/skia_output_surface_impl_on_gpu.cc
 +++ b/components/viz/service/display_embedder/skia_output_surface_impl_on_gpu.cc
-@@ -2166,7 +2166,17 @@
+@@ -2154,17 +2154,29 @@
+     return true;
+   }
+ 
+-#if BUILDFLAG(SUPPORTS_OZONE_X11)
++#if BUILDFLAG(IS_LINUX)
+   // TODO(rivr): Set up a Vulkan swapchain so that Linux can also use
+   // SkiaOutputDeviceDawn.
++#if BUILDFLAG(SUPPORTS_OZONE_X11)
+   if (MayFallBackToSkiaOutputDeviceX11()) {
+     output_device_ = SkiaOutputDeviceX11::Create(
+         context_state_, dependency_->GetSurfaceHandle(),
+         shared_gpu_deps_->memory_tracker(),
          GetDidSwapBuffersCompleteCallback());
      return !!output_device_;
    }
 -  NOTREACHED();
++#endif  // BUILDFLAG(SUPPORTS_OZONE_X11)
 +  scoped_refptr<gl::Presenter> presenter = dependency_->CreatePresenter();
 +  presenter_ = presenter.get();
 +  if (!presenter_) {
@@ -44,7 +57,7 @@
  #endif
 --- a/gpu/config/gpu_finch_features.cc
 +++ b/gpu/config/gpu_finch_features.cc
-@@ -436,7 +436,7 @@
+@@ -433,7 +433,7 @@
  
  // Whether to use PersistentCache for Skia Graphite's pipeline cache.
  BASE_FEATURE(kSkiaGraphiteUsePersistentCache,
@@ -53,6 +66,17 @@
               base::FEATURE_ENABLED_BY_DEFAULT
  #else
               base::FEATURE_DISABLED_BY_DEFAULT
+@@ -562,6 +562,10 @@
+ #elif BUILDFLAG(IS_CHROMEOS)
+   // Graphite on ChromeOS uses the Dawn Vulkan backend. Only enable Graphite
+   // if device would already be using Ganesh/Vulkan.
++  return IsUsingVulkan();
++#elif BUILDFLAG(IS_LINUX)
++  // Graphite on Linux uses the Dawn Vulkan backend. Only enable Graphite if
++  // device would already be using Ganesh/Vulkan.
+   return IsUsingVulkan();
+ #elif BUILDFLAG(IS_WIN) && defined(ARCH_CPU_ARM64)
+   // Graphite on Windows ARM requires further research.
 --- a/media/gpu/chromeos/mailbox_video_frame_converter.cc
 +++ b/media/gpu/chromeos/mailbox_video_frame_converter.cc
 @@ -4,6 +4,7 @@
@@ -186,7 +210,8 @@
 +#endif
 +#endif
 +
- #if BUILDFLAG(SKIA_USE_DAWN) && BUILDFLAG(IS_CHROMEOS)
+-#if BUILDFLAG(SKIA_USE_DAWN) && BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(SKIA_USE_DAWN) && (BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX))
  #include "gpu/command_buffer/service/drm_modifiers_filter_dawn.h"
  #endif
 @@ -360,6 +377,220 @@
@@ -410,6 +435,46 @@
  // static
  std::unique_ptr<GpuInit> GpuInit::Create() {
    if (base::FeatureList::IsEnabled(features::kGpuInitOptimization)) {
+@@ -1041,26 +1272,28 @@
+   [[maybe_unused]] auto* factory =
+       ui::OzonePlatform::GetInstance()->GetSurfaceFactoryOzone();
+   bool filter_set = false;
++#if BUILDFLAG(SKIA_USE_DAWN) && (BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX))
++  if (dawn_context_provider_ && factory->SupportsDrmModifiersFilter()) {
++    CHECK(!filter_set);
++    factory->SetDrmModifiersFilter(std::make_unique<DrmModifiersFilterDawn>(
++        dawn_context_provider_->GetDevice().GetAdapter()));
++    filter_set = true;
++  }
++#endif  // BUILDFLAG(SKIA_USE_DAWN) && (BUILDFLAG(IS_CHROMEOS) ||
++        // BUILDFLAG(IS_LINUX))
+ #if BUILDFLAG(ENABLE_VULKAN)
+-  if (gpu_feature_info_.status_values[GPU_FEATURE_TYPE_VULKAN] ==
++  if (!filter_set &&
++      gpu_feature_info_.status_values[GPU_FEATURE_TYPE_VULKAN] ==
+           kGpuFeatureStatusEnabled &&
+       factory->SupportsDrmModifiersFilter()) {
+     CHECK(!filter_set);
+     DCHECK(vulkan_implementation_ &&
+            vulkan_implementation_->GetVulkanInstance() &&
+            vulkan_implementation_->GetVulkanInstance()->vk_instance() !=
+                VK_NULL_HANDLE);
+     factory->SetDrmModifiersFilter(std::make_unique<DrmModifiersFilterVulkan>(
+         vulkan_implementation_.get()));
+     filter_set = true;
+   }
+ #endif  // BUILDFLAG(ENABLE_VULKAN)
+-#if BUILDFLAG(SKIA_USE_DAWN) && BUILDFLAG(IS_CHROMEOS)
+-  if (dawn_context_provider_ && factory->SupportsDrmModifiersFilter()) {
+-    CHECK(!filter_set);
+-    factory->SetDrmModifiersFilter(std::make_unique<DrmModifiersFilterDawn>(
+-        dawn_context_provider_->GetDevice().GetAdapter()));
+-    filter_set = true;
+-  }
+-#endif  // BUILDFLAG(SKIA_USE_DAWN) && BUILDFLAG(IS_CHROMEOS)
+ #endif  // BUILDFLAG(IS_OZONE)
+ 
+   RecordUMA();
 @@ -1446,6 +1677,18 @@
        DawnContextProvider::Create(gpu_preferences_, gpu_feature_info_,
                                    progress_reporter, validate_adapter_fn);
@@ -492,3 +557,195 @@
          default:
              return DAWN_VALIDATION_ERROR("Unsupported drm format %x.", drmFormat);
      }
+@@ -193,12 +197,16 @@
+     imageFormatPropsChain.Add(&externalImageFormatProps,
+                               VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES);
+ 
+-    DAWN_TRY_CONTEXT(
+-        CheckVkSuccess(device->fn.GetPhysicalDeviceImageFormatProperties2(
+-                           ToBackend(device->GetPhysicalDevice())->GetVkPhysicalDevice(),
+-                           &imageFormatInfo, &imageFormatProps),
+-                       "vkGetPhysicalDeviceImageFormatProperties2"),
+-        "checking external image import support with %s %s", properties.format, properties.usage);
++    ::VkResult result = device->fn.GetPhysicalDeviceImageFormatProperties2(
++        ToBackend(device->GetPhysicalDevice())->GetVkPhysicalDevice(),
++        &imageFormatInfo, &imageFormatProps);
++    DAWN_INVALID_IF(
++        result == VK_ERROR_FORMAT_NOT_SUPPORTED,
++        "Vulkan external image format %s with usage %s is not supported.",
++        properties.format, properties.usage);
++    DAWN_TRY_CONTEXT(
++        CheckVkSuccess(result, "vkGetPhysicalDeviceImageFormatProperties2"),
++        "checking external image import support with %s %s", properties.format, properties.usage);
+ 
+     VkExternalMemoryFeatureFlags featureFlags =
+         externalImageFormatProps.externalMemoryProperties.externalMemoryFeatures;
+--- a/gpu/command_buffer/service/BUILD.gn
++++ b/gpu/command_buffer/service/BUILD.gn
+@@ -555,7 +555,7 @@
+     ]
+     deps += [ "//third_party/dawn/src/dawn:cpp" ]
+ 
+-    if (is_chromeos) {
++    if (is_chromeos || is_linux) {
+       sources += [
+         "drm_modifiers_filter_dawn.cc",
+         "drm_modifiers_filter_dawn.h",
+--- a/gpu/command_buffer/service/drm_modifiers_filter_dawn.cc
++++ b/gpu/command_buffer/service/drm_modifiers_filter_dawn.cc
+@@ -12,7 +12,11 @@
+ #include "components/viz/common/resources/shared_image_format_utils.h"
+ #include "gpu/command_buffer/service/shared_image/shared_image_format_service_utils.h"
+ #include "third_party/dawn/include/dawn/webgpu_cpp.h"
++#if BUILDFLAG(IS_LINUX)
++#include <libdrm/drm_fourcc.h>
++#else
+ #include "third_party/libdrm/src/include/drm/drm_fourcc.h"
++#endif
+ #include "ui/gfx/linux/drm_util_linux.h"
+ 
+ namespace gpu {
+@@ -32,12 +36,37 @@
+     I915_FORMAT_MOD_4_TILED_DG2_RC_CCS_CC,
+ });
+ 
++wgpu::TextureFormat ToDawnFormatOrUndefined(viz::SharedImageFormat format) {
++  if (format == viz::SinglePlaneFormat::kRGBA_8888 ||
++      format == viz::SinglePlaneFormat::kRGBX_8888 ||
++      format == viz::SinglePlaneFormat::kBGRA_8888 ||
++      format == viz::SinglePlaneFormat::kBGRX_8888 ||
++      format == viz::SinglePlaneFormat::kR_8 ||
++      format == viz::SinglePlaneFormat::kRG_88 ||
++      format == viz::SinglePlaneFormat::kR_16 ||
++      format == viz::SinglePlaneFormat::kR_F16 ||
++      format == viz::SinglePlaneFormat::kRG_1616 ||
++      format == viz::SinglePlaneFormat::kRGBA_F16 ||
++      format == viz::SinglePlaneFormat::kRGBA_1010102 ||
++      format == viz::SinglePlaneFormat::kETC1 ||
++      format == viz::MultiPlaneFormat::kNV12 ||
++      format == viz::MultiPlaneFormat::kNV16 ||
++      format == viz::MultiPlaneFormat::kNV24 ||
++      format == viz::MultiPlaneFormat::kNV12A ||
++      format == viz::MultiPlaneFormat::kP010 ||
++      format == viz::MultiPlaneFormat::kP210 ||
++      format == viz::MultiPlaneFormat::kP410) {
++    return ToDawnFormat(format);
++  }
++  return wgpu::TextureFormat::Undefined;
++}
++
+ base::flat_map<viz::SharedImageFormat, std::vector<uint64_t>>
+ GetDawnModifierMap(wgpu::Adapter adapter) {
+   base::flat_map<viz::SharedImageFormat, std::vector<uint64_t>> modifier_map;
+ 
+   for (auto si_format : ui::kDrmSharedImageFormats) {
+-    auto wgpu_format = ToDawnFormat(si_format);
++    auto wgpu_format = ToDawnFormatOrUndefined(si_format);
+     if (wgpu_format == wgpu::TextureFormat::Undefined) {
+       modifier_map.emplace(si_format, std::vector<uint64_t>());
+       continue;
+@@ -91,8 +120,11 @@
+ std::vector<uint64_t> DrmModifiersFilterDawn::Filter(
+     viz::SharedImageFormat format,
+     const std::vector<uint64_t>& modifiers) {
+-  CHECK(viz::HasEquivalentBufferFormat(format));
+-  const auto& modifier_set = modifier_map_.at(format);
++  auto it = modifier_map_.find(format);
++  if (it == modifier_map_.end()) {
++    return {};
++  }
++  const auto& modifier_set = it->second;
+ 
+   std::vector<uint64_t> intersection;
+   for (const auto& modifier : modifiers) {
+--- a/gpu/ipc/service/gpu_init_ozone.cc
++++ b/gpu/ipc/service/gpu_init_ozone.cc
+@@ -22,7 +22,7 @@
+ #include "gpu/vulkan/vulkan_instance.h"
+ #endif
+ 
+-#if BUILDFLAG(SKIA_USE_DAWN) && BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(SKIA_USE_DAWN) && (BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX))
+ #include "gpu/command_buffer/service/dawn_context_provider.h"
+ #include "gpu/command_buffer/service/drm_modifiers_filter_dawn.h"
+ #include "third_party/dawn/include/dawn/webgpu_cpp.h"  // nogncheck
+@@ -80,8 +80,18 @@
+   [[maybe_unused]] auto* factory =
+       ui::OzonePlatform::GetInstance()->GetSurfaceFactoryOzone();
+   bool filter_set = false;
++#if BUILDFLAG(SKIA_USE_DAWN) && (BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX))
++  if (params.dawn_context_provider && factory->SupportsDrmModifiersFilter()) {
++    CHECK(!filter_set);
++    factory->SetDrmModifiersFilter(std::make_unique<DrmModifiersFilterDawn>(
++        params.dawn_context_provider->GetDevice().GetAdapter()));
++    filter_set = true;
++  }
++#endif  // BUILDFLAG(SKIA_USE_DAWN) && (BUILDFLAG(IS_CHROMEOS) ||
++        // BUILDFLAG(IS_LINUX))
+ #if BUILDFLAG(ENABLE_VULKAN)
+-  if (gpu_feature_info.IsFeatureEnabled(GPU_FEATURE_TYPE_VULKAN) &&
++  if (!filter_set &&
++      gpu_feature_info.IsFeatureEnabled(GPU_FEATURE_TYPE_VULKAN) &&
+       factory->SupportsDrmModifiersFilter()) {
+     CHECK(!filter_set);
+     DCHECK(params.vulkan_implementation &&
+@@ -93,14 +103,7 @@
+     filter_set = true;
+   }
+ #endif  // BUILDFLAG(ENABLE_VULKAN)
+-#if BUILDFLAG(SKIA_USE_DAWN) && BUILDFLAG(IS_CHROMEOS)
+-  if (params.dawn_context_provider && factory->SupportsDrmModifiersFilter()) {
+-    CHECK(!filter_set);
+-    factory->SetDrmModifiersFilter(std::make_unique<DrmModifiersFilterDawn>(
+-        params.dawn_context_provider->GetDevice().GetAdapter()));
+-    filter_set = true;
+-  }
+-#endif  // BUILDFLAG(SKIA_USE_DAWN) && BUILDFLAG(IS_CHROMEOS)
++}
+ 
+ } // namespace gpu::gpu_init_internal
+ 
+--- a/media/gfx/mappable_shared_image_video_frame_pool.cc
++++ b/media/gfx/mappable_shared_image_video_frame_pool.cc
+@@ -321,7 +321,12 @@
+     // Set prefers external sampler only for multiplanar formats on ozone based
+     // platforms.
+ #if BUILDFLAG(IS_OZONE)
+-  if (si_format.is_multi_plane()) {
++  if (si_format.is_multi_plane()
++#if BUILDFLAG(IS_LINUX)
++      && !features::IsSkiaGraphiteEnabled(
++             base::CommandLine::ForCurrentProcess())
++#endif
++  ) {
+     si_format.SetPrefersExternalSampler();
+   }
+ #endif
+--- a/media/capture/video/mappable_shared_image_utils.cc
++++ b/media/capture/video/mappable_shared_image_utils.cc
+@@ -4,8 +4,10 @@
+ 
+ #include "media/capture/video/mappable_shared_image_utils.h"
+ 
++#include "base/command_line.h"
+ #include "base/functional/callback_helpers.h"
+ #include "base/logging.h"
++#include "gpu/config/gpu_finch_features.h"
+ #include "media/capture/video/video_capture_gpu_channel_host.h"
+ 
+ namespace media {
+@@ -43,7 +45,14 @@
+   const auto si_usage = gpu::SHARED_IMAGE_USAGE_DISPLAY_READ;
+   auto multiplanar_si_format = viz::MultiPlaneFormat::kNV12;
+ #if BUILDFLAG(IS_OZONE)
++#if BUILDFLAG(IS_LINUX)
++  if (!features::IsSkiaGraphiteEnabled(
++          base::CommandLine::ForCurrentProcess())) {
++    multiplanar_si_format.SetPrefersExternalSampler();
++  }
++#else
+   multiplanar_si_format.SetPrefersExternalSampler();
++#endif
+ #endif
+   *out_shared_image = sii->CreateSharedImage(
+       {multiplanar_si_format, buffer_size, gfx::ColorSpace::CreateREC601(),
