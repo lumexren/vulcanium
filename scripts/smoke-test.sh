@@ -52,6 +52,7 @@ if command -v vulkaninfo >/dev/null 2>&1; then
     VK_KHR_video_decode_queue \
     VK_KHR_video_decode_h264 \
     VK_KHR_video_decode_h265 \
+    VK_KHR_video_decode_vp9 \
     VK_KHR_video_decode_av1 \
     VK_KHR_video_encode_queue \
     VK_KHR_video_encode_h264 \
@@ -59,7 +60,7 @@ if command -v vulkaninfo >/dev/null 2>&1; then
     VK_KHR_video_encode_av1 \
     VK_EXT_image_drm_format_modifier \
     VK_KHR_external_fence_fd; do
-    if echo "${EXTS}" | grep -q "${ext}"; then
+    if grep -q -- "${ext}" <<< "${EXTS}"; then
       echo "  [OK]   ${ext}"
     else
       echo "  [MISS] ${ext}"
@@ -76,7 +77,7 @@ cat <<'EOF'
   - Default Vulkan + Native WebGPU + Video Decode/Encode:
       vulcanium --enable-logging=stderr --vmodule='vulkan_video*=1' chrome://gpu
   - Skia Graphite (Dawn Vulkan):
-      vulcanium --enable-skia-graphite --skia-graphite-dawn-backend=vulkan chrome://gpu
+      vulcanium --enable-features=SkiaGraphite chrome://gpu
   - Wayland Overlay Delegation (subsurface / direct scanout):
       vulcanium --enable-features=WaylandOverlayDelegation
   - Wayland HDR (Plasma 6 / KWin / Hyprland with wp-color-management-v1):
