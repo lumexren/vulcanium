@@ -608,22 +608,42 @@
  #include "gpu/command_buffer/service/dawn_context_provider.h"
  #include "gpu/command_buffer/service/drm_modifiers_filter_dawn.h"
  #include "third_party/dawn/include/dawn/webgpu_cpp.h"  // nogncheck
-@@ -93,12 +93,13 @@
+@@ -80,8 +80,18 @@
+   [[maybe_unused]] auto* factory =
+       ui::OzonePlatform::GetInstance()->GetSurfaceFactoryOzone();
+   bool filter_set = false;
++#if BUILDFLAG(SKIA_USE_DAWN) && (BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX))
++  if (params.dawn_context_provider && factory->SupportsDrmModifiersFilter()) {
++    CHECK(!filter_set);
++    factory->SetDrmModifiersFilter(std::make_unique<DrmModifiersFilterDawn>(
++        params.dawn_context_provider->GetDevice().GetAdapter()));
++    filter_set = true;
++  }
++#endif  // BUILDFLAG(SKIA_USE_DAWN) && (BUILDFLAG(IS_CHROMEOS) ||
++        // BUILDFLAG(IS_LINUX))
+ #if BUILDFLAG(ENABLE_VULKAN)
+-  if (gpu_feature_info.IsFeatureEnabled(GPU_FEATURE_TYPE_VULKAN) &&
++  if (!filter_set &&
++      gpu_feature_info.IsFeatureEnabled(GPU_FEATURE_TYPE_VULKAN) &&
+       factory->SupportsDrmModifiersFilter()) {
+     CHECK(!filter_set);
+     DCHECK(params.vulkan_implementation &&
+@@ -93,14 +103,7 @@
      filter_set = true;
    }
  #endif  // BUILDFLAG(ENABLE_VULKAN)
 -#if BUILDFLAG(SKIA_USE_DAWN) && BUILDFLAG(IS_CHROMEOS)
-+#if BUILDFLAG(SKIA_USE_DAWN) && (BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX))
-   if (params.dawn_context_provider && factory->SupportsDrmModifiersFilter()) {
-     CHECK(!filter_set);
-     factory->SetDrmModifiersFilter(std::make_unique<DrmModifiersFilterDawn>(
-         params.dawn_context_provider->GetDevice().GetAdapter()));
-     filter_set = true;
-   }
+-  if (params.dawn_context_provider && factory->SupportsDrmModifiersFilter()) {
+-    CHECK(!filter_set);
+-    factory->SetDrmModifiersFilter(std::make_unique<DrmModifiersFilterDawn>(
+-        params.dawn_context_provider->GetDevice().GetAdapter()));
+-    filter_set = true;
+-  }
 -#endif  // BUILDFLAG(SKIA_USE_DAWN) && BUILDFLAG(IS_CHROMEOS)
-+#endif  // BUILDFLAG(SKIA_USE_DAWN) && (BUILDFLAG(IS_CHROMEOS) ||
-+        // BUILDFLAG(IS_LINUX))
- }
++}
+ 
+ } // namespace gpu::gpu_init_internal
+ 
 --- a/media/gfx/mappable_shared_image_video_frame_pool.cc
 +++ b/media/gfx/mappable_shared_image_video_frame_pool.cc
 @@ -321,7 +321,12 @@
