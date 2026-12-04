@@ -25,7 +25,7 @@
  
 --- /dev/null
 +++ b/media/gpu/vulkan/vulkan_video_device.h
-@@ -0,0 +1,220 @@
+@@ -0,0 +1,244 @@
 +// Copyright 2026 The Vulcanium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -107,6 +107,24 @@
 +      vkGetPhysicalDeviceImageFormatProperties2 = nullptr;
 +  PFN_vkGetImageDrmFormatModifierPropertiesEXT
 +      vkGetImageDrmFormatModifierPropertiesEXT = nullptr;
++  PFN_vkCreateImageView vkCreateImageView = nullptr;
++  PFN_vkDestroyImageView vkDestroyImageView = nullptr;
++  PFN_vkCreateShaderModule vkCreateShaderModule = nullptr;
++  PFN_vkDestroyShaderModule vkDestroyShaderModule = nullptr;
++  PFN_vkCreateDescriptorSetLayout vkCreateDescriptorSetLayout = nullptr;
++  PFN_vkDestroyDescriptorSetLayout vkDestroyDescriptorSetLayout = nullptr;
++  PFN_vkCreatePipelineLayout vkCreatePipelineLayout = nullptr;
++  PFN_vkDestroyPipelineLayout vkDestroyPipelineLayout = nullptr;
++  PFN_vkCreateComputePipelines vkCreateComputePipelines = nullptr;
++  PFN_vkDestroyPipeline vkDestroyPipeline = nullptr;
++  PFN_vkCreateDescriptorPool vkCreateDescriptorPool = nullptr;
++  PFN_vkDestroyDescriptorPool vkDestroyDescriptorPool = nullptr;
++  PFN_vkAllocateDescriptorSets vkAllocateDescriptorSets = nullptr;
++  PFN_vkUpdateDescriptorSets vkUpdateDescriptorSets = nullptr;
++  PFN_vkCmdBindPipeline vkCmdBindPipeline = nullptr;
++  PFN_vkCmdBindDescriptorSets vkCmdBindDescriptorSets = nullptr;
++  PFN_vkCmdPushConstants vkCmdPushConstants = nullptr;
++  PFN_vkCmdDispatch vkCmdDispatch = nullptr;
 +};
 +
 +struct VkCopyInfo {
@@ -118,6 +136,10 @@
 +  uint32_t copy_queue_family = 0;
 +  VkQueue copy_queue = VK_NULL_HANDLE;
 +  bool copy_queue_is_dedicated_transfer = false;
++  uint32_t compute_queue_family = 0;
++  VkQueue compute_queue = VK_NULL_HANDLE;
++  bool has_compute_queue = false;
++  bool compute_procs_ready = false;
 +  bool has_memory_budget = false;
 +  bool has_sync_fd_fence = false;
 +  bool procs_ready = false;
@@ -211,12 +233,14 @@
 +      encode_import_modifier_cache_;
 +};
 +
-+MEDIA_GPU_EXPORT bool CreateCopyCmdResources(AVVulkanDeviceContext* vk_dev,
-+                                             const VkCopyInfo& info,
-+                                             VkCommandPool* pool_out,
-+                                             VkCommandBuffer* buf_out,
-+                                             VkFence* fence_out,
-+                                             bool export_sync_fd = false);
++MEDIA_GPU_EXPORT bool CreateCopyCmdResources(
++    AVVulkanDeviceContext* vk_dev,
++    const VkCopyInfo& info,
++    VkCommandPool* pool_out,
++    VkCommandBuffer* buf_out,
++    VkFence* fence_out,
++    bool export_sync_fd = false,
++    uint32_t queue_family_override = UINT32_MAX);
 +
 +MEDIA_GPU_EXPORT base::ScopedFD ExportFenceSyncFd(
 +    AVVulkanDeviceContext* vk_dev,
@@ -248,7 +272,7 @@
 +#endif  // MEDIA_GPU_VULKAN_VULKAN_VIDEO_DEVICE_H_
 --- /dev/null
 +++ b/media/gpu/vulkan/vulkan_video_device.cc
-@@ -0,0 +1,1079 @@
+@@ -0,0 +1,1142 @@
 +// Copyright 2026 The Vulcanium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -418,6 +442,24 @@
 +  LOAD_DEV_PROC(vkQueueSubmit);
 +  LOAD_DEV_PROC(vkGetDeviceQueue);
 +  LOAD_DEV_PROC(vkGetImageDrmFormatModifierPropertiesEXT);
++  LOAD_DEV_PROC(vkCreateImageView);
++  LOAD_DEV_PROC(vkDestroyImageView);
++  LOAD_DEV_PROC(vkCreateShaderModule);
++  LOAD_DEV_PROC(vkDestroyShaderModule);
++  LOAD_DEV_PROC(vkCreateDescriptorSetLayout);
++  LOAD_DEV_PROC(vkDestroyDescriptorSetLayout);
++  LOAD_DEV_PROC(vkCreatePipelineLayout);
++  LOAD_DEV_PROC(vkDestroyPipelineLayout);
++  LOAD_DEV_PROC(vkCreateComputePipelines);
++  LOAD_DEV_PROC(vkDestroyPipeline);
++  LOAD_DEV_PROC(vkCreateDescriptorPool);
++  LOAD_DEV_PROC(vkDestroyDescriptorPool);
++  LOAD_DEV_PROC(vkAllocateDescriptorSets);
++  LOAD_DEV_PROC(vkUpdateDescriptorSets);
++  LOAD_DEV_PROC(vkCmdBindPipeline);
++  LOAD_DEV_PROC(vkCmdBindDescriptorSets);
++  LOAD_DEV_PROC(vkCmdPushConstants);
++  LOAD_DEV_PROC(vkCmdDispatch);
 +#undef LOAD_DEV_PROC
 +
 +  if (!info->procs.vkGetImageMemoryRequirements2) {
@@ -523,6 +565,43 @@
 +  p.vkGetDeviceQueue(vk_dev->act_dev, qf, 0, &info->copy_queue);
 +  info->copy_queue_is_dedicated_transfer = dedicated_transfer;
 +
++  uint32_t compute_qf = 0;
++  bool found_compute = false;
++  bool dedicated_compute = false;
++  for (int qi = 0; qi < vk_dev->nb_qf; ++qi) {
++    const VkQueueFlags flags = vk_dev->qf[qi].flags;
++    if ((flags & VK_QUEUE_COMPUTE_BIT) && !(flags & VK_QUEUE_GRAPHICS_BIT)) {
++      compute_qf = static_cast<uint32_t>(vk_dev->qf[qi].idx);
++      found_compute = true;
++      dedicated_compute = true;
++      break;
++    }
++  }
++  if (!found_compute) {
++    for (int qi = 0; qi < vk_dev->nb_qf; ++qi) {
++      if (vk_dev->qf[qi].flags & VK_QUEUE_COMPUTE_BIT) {
++        compute_qf = static_cast<uint32_t>(vk_dev->qf[qi].idx);
++        found_compute = true;
++        break;
++      }
++    }
++  }
++  if (found_compute) {
++    info->compute_queue_family = compute_qf;
++    p.vkGetDeviceQueue(vk_dev->act_dev, compute_qf, 0, &info->compute_queue);
++    info->has_compute_queue = (info->compute_queue != VK_NULL_HANDLE);
++  }
++  info->compute_procs_ready =
++      info->has_compute_queue && p.vkCreateImageView && p.vkDestroyImageView &&
++      p.vkCreateShaderModule && p.vkDestroyShaderModule &&
++      p.vkCreateDescriptorSetLayout && p.vkDestroyDescriptorSetLayout &&
++      p.vkCreatePipelineLayout && p.vkDestroyPipelineLayout &&
++      p.vkCreateComputePipelines && p.vkDestroyPipeline &&
++      p.vkCreateDescriptorPool && p.vkDestroyDescriptorPool &&
++      p.vkAllocateDescriptorSets && p.vkUpdateDescriptorSets &&
++      p.vkCmdBindPipeline && p.vkCmdBindDescriptorSets &&
++      p.vkCmdPushConstants && p.vkCmdDispatch;
++
 +  info->preferred_nv12_modifiers = ProbeExportable2PlaneModifiers(
 +      vk_dev, p, VK_FORMAT_G8_B8R8_2PLANE_420_UNORM);
 +  info->preferred_p010_modifiers = ProbeExportable2PlaneModifiers(
@@ -545,6 +624,10 @@
 +
 +  VLOG(1) << "VulkanVideoDevice copy queue family=" << info->copy_queue_family
 +          << " dedicated_transfer=" << info->copy_queue_is_dedicated_transfer
++          << " compute_qf=" << info->compute_queue_family
++          << " has_compute=" << info->has_compute_queue
++          << " dedicated_compute=" << dedicated_compute
++          << " compute_procs_ready=" << info->compute_procs_ready
 +          << " has_sync_fd_fence=" << info->has_sync_fd_fence
 +          << " preferred_nv12_modifiers="
 +          << info->preferred_nv12_modifiers.size()
@@ -1182,15 +1265,19 @@
 +                            VkCommandPool* pool_out,
 +                            VkCommandBuffer* buf_out,
 +                            VkFence* fence_out,
-+                            bool export_sync_fd) {
++                            bool export_sync_fd,
++                            uint32_t queue_family_override) {
 +  if (!vk_dev || !vk_dev->act_dev || !info.procs_ready) {
 +    return false;
 +  }
 +  const auto& p = info.procs;
++  const uint32_t qf = (queue_family_override != UINT32_MAX)
++                          ? queue_family_override
++                          : info.copy_queue_family;
 +  VkCommandPoolCreateInfo cpci{
 +      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
 +      .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT,
-+      .queueFamilyIndex = info.copy_queue_family,
++      .queueFamilyIndex = qf,
 +  };
 +  VkCommandPool pool = VK_NULL_HANDLE;
 +  if (p.vkCreateCommandPool(vk_dev->act_dev, &cpci, nullptr, &pool) !=
