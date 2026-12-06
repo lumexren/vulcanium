@@ -2,7 +2,7 @@
 
 Chromium with native Wayland Vulkan rendering, Skia Graphite, native WebGPU, and Vulkan Video decoding & encoding.
 
-[Latest Release](https://github.com/lumexren/vulcanium/releases/latest) · [Patches](patches/README.md) · [Hardware Report](https://github.com/lumexren/vulcanium/issues/new?template=hardware_report.yml) · [License (BSD-3-Clause)](LICENSE)
+[Latest Release](https://github.com/lumexren/vulcanium/releases/latest) · [Wiki](https://github.com/lumexren/vulcanium/wiki) · [Patches](patches/README.md) · [Hardware Report](https://github.com/lumexren/vulcanium/issues/new?template=hardware_report.yml) · [License (BSD-3-Clause)](LICENSE)
 
 > [!IMPORTANT]
 > I maintain this project solo and build all three browsers locally on my own machine. Because of that, major Chromium version updates follow a monthly cadence and are released as soon as the first matching Ungoogled-Chromium and Helium versions are published. Bug fixes are exempt from this schedule and will be built and released on top of the current version as soon as they are resolved.
@@ -18,6 +18,16 @@ Chromium with native Wayland Vulkan rendering, Skia Graphite, native WebGPU, and
 - Linux on Wayland with a Vulkan-capable GPU and driver supporting `VK_KHR_video_decode_queue` / `VK_KHR_video_encode_queue`.
 - Tested primarily on NVIDIA proprietary drivers; AMD (`RADV`) and Intel (`ANV`) users are welcome to share results via the [Hardware Compatibility report](https://github.com/lumexren/vulcanium/issues/new?template=hardware_report.yml).
 - Custom user flags can be added to `~/.config/vulcanium-flags.conf` (or `~/.config/helcanium-flags.conf` for Helcanium); conflicting VA-API flags are stripped automatically by the launcher.
+
+## Documentation
+
+Full guides and reference pages are available on the [GitHub Wiki](https://github.com/lumexren/vulcanium/wiki):
+
+- [`chrome://gpu` Guide](https://github.com/lumexren/vulcanium/wiki/Chrome-GPU-Guide) — Explanation of every Vulkan Video codec badge, queue, and zero-copy status row.
+- [Configuration & Flags](https://github.com/lumexren/vulcanium/wiki/Configuration-and-Flags) — Default flags, user overrides, `SkiaGraphite`, Wayland explicit sync, and environment variables.
+- [Architecture & Patches](https://github.com/lumexren/vulcanium/wiki/Architecture-and-Patches) — Overview of the decode, encode, and Wayland DMA-BUF pipelines.
+- [Troubleshooting & Hardware](https://github.com/lumexren/vulcanium/wiki/Troubleshooting-and-Hardware) — Verifying `VulkanVideoDecoder`, vendor notes (NVIDIA, RADV, ANV), and common issues.
+- [Building from Source](https://github.com/lumexren/vulcanium/wiki/Building-from-Source) — Arch `makepkg`, portable builds, and standalone `gn` + `ninja`.
 
 ## Install (Arch Linux / AUR)
 
@@ -37,7 +47,7 @@ paru -S vulcanium-bin   # or ungoogled-vulcanium-bin / helcanium-bin
 
 ## Build
 
-See [patches/README.md](patches/README.md) for the patch architecture and target files.
+See [Building from Source](https://github.com/lumexren/vulcanium/wiki/Building-from-Source) on the Wiki and [patches/README.md](patches/README.md) for the patch architecture and target files.
 
 ### Arch Linux (`makepkg`)
 
@@ -63,6 +73,9 @@ VULCANIUM_PORTABLE=1 makepkg -si
 ## Screenshots
 
 ### Graphics Feature Status (`chrome://gpu`)
+
+See the [`chrome://gpu` Guide](https://github.com/lumexren/vulcanium/wiki/Chrome-GPU-Guide) for a breakdown of each Vulkan Video codec, queue, and zero-copy status entry.
+
 ![Graphics Feature Status](docs/screenshots/chrome-gpu.png)
 
 ### Driver Information (`GaneshVulkan` + `ANGLE_VULKAN`)
