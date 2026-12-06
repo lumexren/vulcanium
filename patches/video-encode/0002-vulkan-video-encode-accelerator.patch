@@ -260,7 +260,7 @@
 +#endif  // MEDIA_GPU_VULKAN_VULKAN_VIDEO_ENCODE_ACCELERATOR_H_
 --- /dev/null
 +++ b/media/gpu/vulkan/vulkan_video_encode_accelerator.cc
-@@ -0,0 +1,2621 @@
+@@ -0,0 +1,2829 @@
 +// Copyright 2026 The Vulcanium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -274,6 +274,7 @@
 +#include <algorithm>
 +#include <array>
 +#include <cstring>
++#include <optional>
 +#include <utility>
 +#include <vector>
 +
@@ -285,6 +286,8 @@
 +#include "base/numerics/safe_conversions.h"
 +#include "base/posix/eintr_wrapper.h"
 +#include "base/task/sequenced_task_runner.h"
++#include "gpu/command_buffer/client/client_shared_image.h"
++#include "gpu/command_buffer/common/mailbox.h"
 +#include "media/base/media_log.h"
 +#include "media/base/video_frame.h"
 +#include "media/base/video_util.h"
@@ -484,6 +487,8 @@
 +    VkCommandBuffer cb,
 +    VkFence fence,
 +    const gfx::NativePixmapHandle& handle,
++    VkImage existing_src_img,
++    bool existing_src_disjoint,
 +    const gfx::Size& coded_size,
 +    const gfx::Rect& visible_rect,
 +    int enc_w,
@@ -491,16 +496,23 @@
 +    VkFormat src_vk_format,
 +    AVFrame* dst_hw_frame,
 +    VkImage* out_src_img,
-+    VkDeviceMemory out_src_mem[2]) {
++    VkDeviceMemory out_src_mem[2],
++    bool* out_src_disjoint) {
 +  *out_src_img = VK_NULL_HANDLE;
 +  out_src_mem[0] = VK_NULL_HANDLE;
 +  out_src_mem[1] = VK_NULL_HANDLE;
++  if (out_src_disjoint) {
++    *out_src_disjoint = existing_src_disjoint;
++  }
 +  if (!vk_dev || !vk_dev->act_dev || !info.procs_ready ||
 +      !info.procs.vkGetMemoryFdPropertiesKHR || cmd_pool == VK_NULL_HANDLE ||
 +      cb == VK_NULL_HANDLE || fence == VK_NULL_HANDLE ||
-+      handle.planes.size() != 2 || !handle.planes[0].fd.is_valid() ||
 +      coded_size.IsEmpty() || enc_w <= 0 || enc_h <= 0 || !dst_hw_frame ||
 +      !dst_hw_frame->hw_frames_ctx) {
++    return false;
++  }
++  if (existing_src_img == VK_NULL_HANDLE &&
++      (handle.planes.size() != 2 || !handle.planes[0].fd.is_valid())) {
 +    return false;
 +  }
 +
@@ -514,6 +526,15 @@
 +    return false;
 +  }
 +
++  const auto& p = info.procs;
++  VkImage src_img = existing_src_img;
++  VkDeviceMemory src_mem[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
++  bool same_dmabuf = true;
++  bool disjoint = existing_src_disjoint;
++  int64_t logged_dmabuf_size = -1;
++  uint64_t logged_req_size = 0;
++
++  if (src_img == VK_NULL_HANDLE) {
 +  if (handle.modifier == gfx::NativePixmapHandle::kNoModifier) {
 +    static bool logged_no_mod = false;
 +    if (!logged_no_mod) {
@@ -523,12 +544,11 @@
 +    return false;
 +  }
 +
-+  const auto& p = info.procs;
 +  const bool has_plane1_fd = handle.planes[1].fd.is_valid();
-+  const bool same_dmabuf =
++  same_dmabuf =
 +      !has_plane1_fd ||
 +      SameInodeFd(handle.planes[0].fd.get(), handle.planes[1].fd.get());
-+  const bool disjoint = !same_dmabuf;
++  disjoint = !same_dmabuf;
 +  if (disjoint &&
 +      (!p.vkGetImageMemoryRequirements2 || !p.vkBindImageMemory2)) {
 +    return false;
@@ -639,16 +659,10 @@
 +      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
 +  };
 +
-+  VkImage src_img = VK_NULL_HANDLE;
-+  VkDeviceMemory src_mem[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
-+
 +  if (p.vkCreateImage(vk_dev->act_dev, &ici, nullptr, &src_img) != VK_SUCCESS) {
 +    CleanupDmabufImport(vk_dev->act_dev, p, &src_img, src_mem);
 +    return false;
 +  }
-+
-+  int64_t logged_dmabuf_size = -1;
-+  uint64_t logged_req_size = 0;
 +
 +  if (same_dmabuf) {
 +    VkMemoryRequirements req{};
@@ -849,10 +863,17 @@
 +      return false;
 +    }
 +  }
++  }  // end if (src_img == VK_NULL_HANDLE)
++
++  auto cleanup_src_on_err = [&]() {
++    if (existing_src_img == VK_NULL_HANDLE) {
++      CleanupDmabufImport(vk_dev->act_dev, p, &src_img, src_mem);
++    }
++  };
 +
 +  if (p.vkResetCommandPool(vk_dev->act_dev, cmd_pool, 0) != VK_SUCCESS ||
 +      p.vkResetFences(vk_dev->act_dev, 1, &fence) != VK_SUCCESS) {
-+    CleanupDmabufImport(vk_dev->act_dev, p, &src_img, src_mem);
++    cleanup_src_on_err();
 +    return false;
 +  }
 +
@@ -861,7 +882,7 @@
 +      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
 +  };
 +  if (p.vkBeginCommandBuffer(cb, &cbbi) != VK_SUCCESS) {
-+    CleanupDmabufImport(vk_dev->act_dev, p, &src_img, src_mem);
++    cleanup_src_on_err();
 +    return false;
 +  }
 +
@@ -908,7 +929,7 @@
 +  const uint32_t copy_h = static_cast<uint32_t>(
 +      std::min({vis_h, enc_h, std::max(0, coded_size.height() - vis_y)}));
 +  if (copy_w == 0 || copy_h == 0) {
-+    CleanupDmabufImport(vk_dev->act_dev, p, &src_img, src_mem);
++    cleanup_src_on_err();
 +    return false;
 +  }
 +
@@ -983,7 +1004,7 @@
 +  }
 +
 +  if (p.vkEndCommandBuffer(cb) != VK_SUCCESS) {
-+    CleanupDmabufImport(vk_dev->act_dev, p, &src_img, src_mem);
++    cleanup_src_on_err();
 +    return false;
 +  }
 +
@@ -1043,7 +1064,7 @@
 +  }
 +
 +  static bool logged_diag = false;
-+  if (!logged_diag) {
++  if (!logged_diag && existing_src_img == VK_NULL_HANDLE) {
 +    logged_diag = true;
 +    VLOG(1) << "CopyDmabufToVkFrame diag: coded=" << coded_size.ToString()
 +            << " vis=" << visible_rect.ToString() << " enc=" << enc_w << "x"
@@ -1062,13 +1083,18 @@
 +  }
 +
 +  if (sr != VK_SUCCESS) {
-+    CleanupDmabufImport(vk_dev->act_dev, p, &src_img, src_mem);
++    cleanup_src_on_err();
 +    return false;
 +  }
 +
-+  *out_src_img = src_img;
-+  out_src_mem[0] = src_mem[0];
-+  out_src_mem[1] = src_mem[1];
++  if (existing_src_img == VK_NULL_HANDLE) {
++    *out_src_img = src_img;
++    out_src_mem[0] = src_mem[0];
++    out_src_mem[1] = src_mem[1];
++  }
++  if (out_src_disjoint) {
++    *out_src_disjoint = disjoint;
++  }
 +  return true;
 +}
 +
@@ -1200,9 +1226,8 @@
 +  VkImage src_img = VK_NULL_HANDLE;
 +  VkDeviceMemory src_mem[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
 +  VkImageView src_view = VK_NULL_HANDLE;
-+  VkImageView dst_y_view = VK_NULL_HANDLE;
-+  VkImageView dst_uv_view = VK_NULL_HANDLE;
 +  VkDescriptorSet desc_set = VK_NULL_HANDLE;
++  std::optional<gpu::Mailbox> cached_src_mailbox;
 +  scoped_refptr<VideoFrame> input_frame;
 +  base::ScopedFD sync_fd;
 +  bool fence_already_signaled = false;
@@ -1216,18 +1241,67 @@
 +    p.vkDestroyImageView(dev, slot.src_view, nullptr);
 +    slot.src_view = VK_NULL_HANDLE;
 +  }
-+  if (slot.dst_y_view != VK_NULL_HANDLE) {
-+    p.vkDestroyImageView(dev, slot.dst_y_view, nullptr);
-+    slot.dst_y_view = VK_NULL_HANDLE;
++}
++
++struct CachedDstViews {
++  VkImage img0 = VK_NULL_HANDLE;
++  VkImage img1 = VK_NULL_HANDLE;
++  VkImageView y_view = VK_NULL_HANDLE;
++  VkImageView uv_view = VK_NULL_HANDLE;
++};
++
++struct CachedSrcImport {
++  gpu::Mailbox mailbox;
++  gfx::Size coded_size;
++  VkFormat vk_format = VK_FORMAT_UNDEFINED;
++  bool is_rgb_compute = false;
++  bool disjoint = false;
++  VkImage img = VK_NULL_HANDLE;
++  VkDeviceMemory mem[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
++  VkImageView view = VK_NULL_HANDLE;
++  uint64_t last_used_seq = 0;
++  int in_flight_refs = 0;
++};
++
++}  // namespace
++
++struct VulkanEncodeCopyState {
++  static constexpr size_t kMaxCachedSrcImports = 6;
++  std::array<EncodeCopySlot, kEncodeCopyRingSize> slots;
++  size_t next_slot = 0;
++  VkShaderModule shader_module = VK_NULL_HANDLE;
++  VkDescriptorSetLayout desc_layout = VK_NULL_HANDLE;
++  VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
++  VkPipeline pipeline = VK_NULL_HANDLE;
++  VkDescriptorPool desc_pool = VK_NULL_HANDLE;
++  bool compute_init_attempted = false;
++  bool compute_ready = false;
++  std::vector<CachedDstViews> dst_views_cache;
++  std::vector<CachedSrcImport> src_import_cache;
++  uint64_t src_import_seq = 0;
++};
++
++namespace {
++
++void DestroySrcImportCache(AVVulkanDeviceContext* vk_dev,
++                           const VkCopyProcs& p,
++                           VulkanEncodeCopyState* state) {
++  if (!vk_dev || !vk_dev->act_dev || !state) {
++    return;
 +  }
-+  if (slot.dst_uv_view != VK_NULL_HANDLE) {
-+    p.vkDestroyImageView(dev, slot.dst_uv_view, nullptr);
-+    slot.dst_uv_view = VK_NULL_HANDLE;
++  VkDevice dev = vk_dev->act_dev;
++  for (auto& entry : state->src_import_cache) {
++    if (entry.view != VK_NULL_HANDLE && p.vkDestroyImageView) {
++      p.vkDestroyImageView(dev, entry.view, nullptr);
++    }
++    CleanupDmabufImport(dev, p, &entry.img, entry.mem);
 +  }
++  state->src_import_cache.clear();
 +}
 +
 +bool ReapEncodeCopySlot(AVVulkanDeviceContext* vk_dev,
 +                        const VkCopyProcs& p,
++                        VulkanEncodeCopyState* state,
 +                        EncodeCopySlot& slot,
 +                        bool wait) {
 +  if (!slot.in_flight) {
@@ -1250,30 +1324,31 @@
 +      }
 +    }
 +  }
-+  CleanupSlotImageViews(vk_dev->act_dev, p, slot);
-+  CleanupDmabufImport(vk_dev->act_dev, p, &slot.src_img, slot.src_mem);
++  if (slot.cached_src_mailbox.has_value()) {
++    if (state) {
++      for (auto& entry : state->src_import_cache) {
++        if (entry.mailbox == *slot.cached_src_mailbox &&
++            entry.in_flight_refs > 0) {
++          --entry.in_flight_refs;
++          break;
++        }
++      }
++    }
++    slot.cached_src_mailbox.reset();
++    slot.src_view = VK_NULL_HANDLE;
++    slot.src_img = VK_NULL_HANDLE;
++    slot.src_mem[0] = VK_NULL_HANDLE;
++    slot.src_mem[1] = VK_NULL_HANDLE;
++  } else {
++    CleanupSlotImageViews(vk_dev->act_dev, p, slot);
++    CleanupDmabufImport(vk_dev->act_dev, p, &slot.src_img, slot.src_mem);
++  }
 +  slot.input_frame.reset();
 +  slot.sync_fd.reset();
 +  slot.fence_already_signaled = false;
 +  slot.in_flight = false;
 +  return true;
 +}
-+
-+}  // namespace
-+
-+struct VulkanEncodeCopyState {
-+  std::array<EncodeCopySlot, kEncodeCopyRingSize> slots;
-+  size_t next_slot = 0;
-+  VkShaderModule shader_module = VK_NULL_HANDLE;
-+  VkDescriptorSetLayout desc_layout = VK_NULL_HANDLE;
-+  VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
-+  VkPipeline pipeline = VK_NULL_HANDLE;
-+  VkDescriptorPool desc_pool = VK_NULL_HANDLE;
-+  bool compute_init_attempted = false;
-+  bool compute_ready = false;
-+};
-+
-+namespace {
 +
 +void DestroyComputePipeline(AVVulkanDeviceContext* vk_dev,
 +                            const VkCopyProcs& p,
@@ -1302,6 +1377,15 @@
 +    p.vkDestroyShaderModule(dev, state->shader_module, nullptr);
 +    state->shader_module = VK_NULL_HANDLE;
 +  }
++  for (auto& cached : state->dst_views_cache) {
++    if (cached.y_view != VK_NULL_HANDLE && p.vkDestroyImageView) {
++      p.vkDestroyImageView(dev, cached.y_view, nullptr);
++    }
++    if (cached.uv_view != VK_NULL_HANDLE && p.vkDestroyImageView) {
++      p.vkDestroyImageView(dev, cached.uv_view, nullptr);
++    }
++  }
++  state->dst_views_cache.clear();
 +  for (auto& slot : state->slots) {
 +    slot.desc_set = VK_NULL_HANDLE;
 +  }
@@ -1442,6 +1526,8 @@
 +    VulkanEncodeCopyState* state,
 +    EncodeCopySlot* slot,
 +    const gfx::NativePixmapHandle& handle,
++    VkImage existing_src_img,
++    VkImageView existing_src_view,
 +    const gfx::Size& coded_size,
 +    const gfx::Rect& visible_rect,
 +    int enc_w,
@@ -1451,13 +1537,20 @@
 +  if (!vk_dev || !vk_dev->act_dev || !state || !state->compute_ready || !slot ||
 +      !info.compute_procs_ready || slot->cmd_pool == VK_NULL_HANDLE ||
 +      slot->cmd_buf == VK_NULL_HANDLE || slot->fence == VK_NULL_HANDLE ||
-+      slot->desc_set == VK_NULL_HANDLE || handle.planes.empty() ||
-+      !handle.planes[0].fd.is_valid() || coded_size.IsEmpty() || enc_w <= 0 ||
++      slot->desc_set == VK_NULL_HANDLE || coded_size.IsEmpty() || enc_w <= 0 ||
 +      enc_h <= 0 || !dst_hw_frame || !dst_hw_frame->hw_frames_ctx) {
 +    return false;
 +  }
-+  if (handle.modifier == gfx::NativePixmapHandle::kNoModifier) {
-+    return false;
++  const bool have_cached_src =
++      (existing_src_img != VK_NULL_HANDLE &&
++       existing_src_view != VK_NULL_HANDLE);
++  if (!have_cached_src) {
++    if (handle.planes.empty() || !handle.planes[0].fd.is_valid()) {
++      return false;
++    }
++    if (handle.modifier == gfx::NativePixmapHandle::kNoModifier) {
++      return false;
++    }
 +  }
 +
 +  auto* frames_ctx =
@@ -1472,7 +1565,11 @@
 +
 +  const auto& p = info.procs;
 +  VkDevice dev = vk_dev->act_dev;
++  VkImage src_img = existing_src_img;
++  VkDeviceMemory src_mem[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
++  VkImageView src_view = existing_src_view;
 +
++  if (!have_cached_src) {
 +  if (p.vkGetPhysicalDeviceImageFormatProperties2 && vk_dev->phys_dev) {
 +    auto* vvd = VulkanVideoDevice::GetInstance();
 +    std::optional<bool> cached = vvd->LookupEncodeImportModifier(
@@ -1559,8 +1656,6 @@
 +      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
 +  };
 +
-+  VkImage src_img = VK_NULL_HANDLE;
-+  VkDeviceMemory src_mem[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
 +  if (p.vkCreateImage(dev, &ici, nullptr, &src_img) != VK_SUCCESS) {
 +    return false;
 +  }
@@ -1643,24 +1738,6 @@
 +    return false;
 +  }
 +
-+  const bool two_dst_imgs = (dst_vk->img[1] != VK_NULL_HANDLE);
-+  VkImageView src_view = VK_NULL_HANDLE;
-+  VkImageView dst_y_view = VK_NULL_HANDLE;
-+  VkImageView dst_uv_view = VK_NULL_HANDLE;
-+
-+  const auto cleanup_all = [&]() {
-+    if (dst_uv_view != VK_NULL_HANDLE) {
-+      p.vkDestroyImageView(dev, dst_uv_view, nullptr);
-+    }
-+    if (dst_y_view != VK_NULL_HANDLE) {
-+      p.vkDestroyImageView(dev, dst_y_view, nullptr);
-+    }
-+    if (src_view != VK_NULL_HANDLE) {
-+      p.vkDestroyImageView(dev, src_view, nullptr);
-+    }
-+    CleanupDmabufImport(dev, p, &src_img, src_mem);
-+  };
-+
 +  VkImageViewCreateInfo src_vci{
 +      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
 +      .image = src_img,
@@ -1669,38 +1746,82 @@
 +      .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
 +  };
 +  if (p.vkCreateImageView(dev, &src_vci, nullptr, &src_view) != VK_SUCCESS) {
-+    cleanup_all();
++    CleanupDmabufImport(dev, p, &src_img, src_mem);
 +    return false;
 +  }
++  }  // end if (!have_cached_src)
 +
-+  VkImageViewCreateInfo y_vci{
-+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-+      .image = dst_vk->img[0],
-+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
-+      .format = VK_FORMAT_R8_UNORM,
-+      .subresourceRange =
-+          {two_dst_imgs ? static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_COLOR_BIT)
-+                        : static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_PLANE_0_BIT),
-+           0, 1, 0, 1},
++  const bool two_dst_imgs = (dst_vk->img[1] != VK_NULL_HANDLE);
++  VkImageView dst_y_view = VK_NULL_HANDLE;
++  VkImageView dst_uv_view = VK_NULL_HANDLE;
++
++  const auto cleanup_all = [&]() {
++    if (!have_cached_src) {
++      if (src_view != VK_NULL_HANDLE) {
++        p.vkDestroyImageView(dev, src_view, nullptr);
++      }
++      CleanupDmabufImport(dev, p, &src_img, src_mem);
++    }
 +  };
-+  if (p.vkCreateImageView(dev, &y_vci, nullptr, &dst_y_view) != VK_SUCCESS) {
-+    cleanup_all();
-+    return false;
++
++  const VkImage dst_img0 = dst_vk->img[0];
++  const VkImage dst_img1 = two_dst_imgs ? dst_vk->img[1] : VK_NULL_HANDLE;
++  for (const auto& cached : state->dst_views_cache) {
++    if (cached.img0 == dst_img0 && cached.img1 == dst_img1) {
++      dst_y_view = cached.y_view;
++      dst_uv_view = cached.uv_view;
++      break;
++    }
 +  }
 +
-+  VkImageViewCreateInfo uv_vci{
-+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-+      .image = two_dst_imgs ? dst_vk->img[1] : dst_vk->img[0],
-+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
-+      .format = VK_FORMAT_R8G8_UNORM,
-+      .subresourceRange =
-+          {two_dst_imgs ? static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_COLOR_BIT)
-+                        : static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_PLANE_1_BIT),
-+           0, 1, 0, 1},
-+  };
-+  if (p.vkCreateImageView(dev, &uv_vci, nullptr, &dst_uv_view) != VK_SUCCESS) {
-+    cleanup_all();
-+    return false;
++  if (dst_y_view == VK_NULL_HANDLE || dst_uv_view == VK_NULL_HANDLE) {
++    VkImageViewCreateInfo y_vci{
++        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
++        .image = dst_img0,
++        .viewType = VK_IMAGE_VIEW_TYPE_2D,
++        .format = VK_FORMAT_R8_UNORM,
++        .subresourceRange =
++            {two_dst_imgs
++                 ? static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_COLOR_BIT)
++                 : static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_PLANE_0_BIT),
++             0, 1, 0, 1},
++    };
++    if (p.vkCreateImageView(dev, &y_vci, nullptr, &dst_y_view) != VK_SUCCESS) {
++      cleanup_all();
++      return false;
++    }
++
++    VkImageViewCreateInfo uv_vci{
++        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
++        .image = two_dst_imgs ? dst_img1 : dst_img0,
++        .viewType = VK_IMAGE_VIEW_TYPE_2D,
++        .format = VK_FORMAT_R8G8_UNORM,
++        .subresourceRange =
++            {two_dst_imgs
++                 ? static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_COLOR_BIT)
++                 : static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_PLANE_1_BIT),
++             0, 1, 0, 1},
++    };
++    if (p.vkCreateImageView(dev, &uv_vci, nullptr, &dst_uv_view) !=
++        VK_SUCCESS) {
++      p.vkDestroyImageView(dev, dst_y_view, nullptr);
++      cleanup_all();
++      return false;
++    }
++
++    if (state->dst_views_cache.size() >= 32) {
++      for (auto& cached : state->dst_views_cache) {
++        if (cached.y_view != VK_NULL_HANDLE) {
++          p.vkDestroyImageView(dev, cached.y_view, nullptr);
++        }
++        if (cached.uv_view != VK_NULL_HANDLE) {
++          p.vkDestroyImageView(dev, cached.uv_view, nullptr);
++        }
++      }
++      state->dst_views_cache.clear();
++    }
++    state->dst_views_cache.push_back(
++        CachedDstViews{dst_img0, dst_img1, dst_y_view, dst_uv_view});
 +  }
 +
 +  VkDescriptorImageInfo img_infos[3] = {
@@ -1903,12 +2024,12 @@
 +    dst_vk->sem_value[1] += 1;
 +  }
 +
-+  slot->src_img = src_img;
-+  slot->src_mem[0] = src_mem[0];
-+  slot->src_mem[1] = src_mem[1];
-+  slot->src_view = src_view;
-+  slot->dst_y_view = dst_y_view;
-+  slot->dst_uv_view = dst_uv_view;
++  if (!have_cached_src) {
++    slot->src_img = src_img;
++    slot->src_mem[0] = src_mem[0];
++    slot->src_mem[1] = src_mem[1];
++    slot->src_view = src_view;
++  }
 +  return true;
 +}
 +
@@ -2230,36 +2351,12 @@
 +  }
 +
 +  const size_t expected_planes = is_rgb_compute ? 1 : 2;
-+  gfx::NativePixmapHandle pixmap_handle;
-+  bool have_handle = false;
-+
-+  if (frame->HasMappableSharedImage()) {
-+    gfx::GpuMemoryBufferHandle gmb_handle = frame->GetGpuMemoryBufferHandle();
-+    if (gmb_handle.type == gfx::GpuMemoryBufferType::NATIVE_PIXMAP) {
-+      pixmap_handle = std::move(gmb_handle).native_pixmap_handle();
-+      have_handle = pixmap_handle.planes.size() == expected_planes;
-+    }
-+  } else if (frame->storage_type() == VideoFrame::STORAGE_DMABUFS &&
-+             frame->layout().num_planes() == expected_planes &&
-+             frame->NumDmabufFds() >= 1) {
-+    const size_t num_fds = frame->NumDmabufFds();
-+    const auto& layout_planes = frame->layout().planes();
-+    for (size_t i = 0; i < expected_planes; ++i) {
-+      const size_t fd_idx = (i < num_fds) ? i : 0;
-+      base::ScopedFD dup_fd(HANDLE_EINTR(dup(frame->GetDmabufFd(fd_idx))));
-+      if (!dup_fd.is_valid()) {
-+        return false;
-+      }
-+      pixmap_handle.planes.emplace_back(layout_planes[i].stride,
-+                                        layout_planes[i].offset,
-+                                        layout_planes[i].size,
-+                                        std::move(dup_fd));
-+    }
-+    pixmap_handle.modifier = frame->layout().modifier();
-+    have_handle = true;
-+  }
-+
-+  if (!have_handle) {
++  const bool is_mappable_si =
++      frame->HasMappableSharedImage() && frame->shared_image() != nullptr;
++  if (!is_mappable_si &&
++      !(frame->storage_type() == VideoFrame::STORAGE_DMABUFS &&
++        frame->layout().num_planes() == expected_planes &&
++        frame->NumDmabufFds() >= 1)) {
 +    return false;
 +  }
 +
@@ -2267,7 +2364,8 @@
 +    copy_state_ = std::make_unique<VulkanEncodeCopyState>();
 +  }
 +  for (auto& s : copy_state_->slots) {
-+    ReapEncodeCopySlot(vk_dev, copy_info->procs, s, /*wait=*/false);
++    ReapEncodeCopySlot(vk_dev, copy_info->procs, copy_state_.get(), s,
++                       /*wait=*/false);
 +  }
 +
 +  if (is_rgb_compute &&
@@ -2287,31 +2385,137 @@
 +    }
 +  }
 +  if (slot.in_flight &&
-+      !ReapEncodeCopySlot(vk_dev, copy_info->procs, slot, /*wait=*/true)) {
++      !ReapEncodeCopySlot(vk_dev, copy_info->procs, copy_state_.get(), slot,
++                          /*wait=*/true)) {
 +    return false;
 +  }
 +
++  CachedSrcImport* cache_hit = nullptr;
++  std::optional<gpu::Mailbox> si_mailbox;
++  if (is_mappable_si) {
++    si_mailbox = frame->shared_image()->mailbox();
++    for (auto& entry : copy_state_->src_import_cache) {
++      if (entry.mailbox == *si_mailbox &&
++          entry.coded_size == frame->coded_size() &&
++          entry.vk_format == src_vk_format &&
++          entry.is_rgb_compute == is_rgb_compute) {
++        cache_hit = &entry;
++        break;
++      }
++    }
++  }
++
++  gfx::NativePixmapHandle pixmap_handle;
++  if (!cache_hit) {
++    bool have_handle = false;
++    if (is_mappable_si) {
++      gfx::GpuMemoryBufferHandle gmb_handle =
++          frame->GetGpuMemoryBufferHandle();
++      if (gmb_handle.type == gfx::GpuMemoryBufferType::NATIVE_PIXMAP) {
++        pixmap_handle = std::move(gmb_handle).native_pixmap_handle();
++        have_handle = pixmap_handle.planes.size() == expected_planes;
++      }
++    } else {
++      const size_t num_fds = frame->NumDmabufFds();
++      const auto& layout_planes = frame->layout().planes();
++      for (size_t i = 0; i < expected_planes; ++i) {
++        const size_t fd_idx = (i < num_fds) ? i : 0;
++        base::ScopedFD dup_fd(HANDLE_EINTR(dup(frame->GetDmabufFd(fd_idx))));
++        if (!dup_fd.is_valid()) {
++          return false;
++        }
++        pixmap_handle.planes.emplace_back(layout_planes[i].stride,
++                                          layout_planes[i].offset,
++                                          layout_planes[i].size,
++                                          std::move(dup_fd));
++      }
++      pixmap_handle.modifier = frame->layout().modifier();
++      have_handle = true;
++    }
++    if (!have_handle) {
++      return false;
++    }
++  }
++
++  bool out_disjoint = false;
 +  if (is_rgb_compute) {
 +    if (!ConvertRgbDmabufToVkFrame(
 +            vk_dev, *copy_info, copy_state_.get(), &slot, pixmap_handle,
-+            frame->coded_size(), frame->visible_rect(), codec_context_->width,
++            cache_hit ? cache_hit->img : VK_NULL_HANDLE,
++            cache_hit ? cache_hit->view : VK_NULL_HANDLE, frame->coded_size(),
++            frame->visible_rect(), codec_context_->width,
 +            codec_context_->height, src_vk_format, hw_frame)) {
 +      return false;
 +    }
 +  } else {
 +    VkImage out_img = VK_NULL_HANDLE;
 +    VkDeviceMemory out_mem[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
-+    if (!CopyDmabufToVkFrame(vk_dev, *copy_info, slot.cmd_pool, slot.cmd_buf,
-+                             slot.fence, pixmap_handle, frame->coded_size(),
-+                             frame->visible_rect(), codec_context_->width,
-+                             codec_context_->height, src_vk_format, hw_frame,
-+                             &out_img, out_mem)) {
++    if (!CopyDmabufToVkFrame(
++            vk_dev, *copy_info, slot.cmd_pool, slot.cmd_buf, slot.fence,
++            pixmap_handle, cache_hit ? cache_hit->img : VK_NULL_HANDLE,
++            cache_hit ? cache_hit->disjoint : false, frame->coded_size(),
++            frame->visible_rect(), codec_context_->width,
++            codec_context_->height, src_vk_format, hw_frame, &out_img,
++            out_mem, &out_disjoint)) {
 +      return false;
 +    }
-+    slot.src_img = out_img;
-+    slot.src_mem[0] = out_mem[0];
-+    slot.src_mem[1] = out_mem[1];
++    if (!cache_hit) {
++      slot.src_img = out_img;
++      slot.src_mem[0] = out_mem[0];
++      slot.src_mem[1] = out_mem[1];
++    }
 +  }
++
++  if (cache_hit) {
++    ++cache_hit->in_flight_refs;
++    cache_hit->last_used_seq = ++copy_state_->src_import_seq;
++    slot.cached_src_mailbox = *si_mailbox;
++  } else if (si_mailbox.has_value() && slot.src_img != VK_NULL_HANDLE) {
++    if (copy_state_->src_import_cache.size() >=
++        VulkanEncodeCopyState::kMaxCachedSrcImports) {
++      auto lru_it = copy_state_->src_import_cache.end();
++      for (auto it = copy_state_->src_import_cache.begin();
++           it != copy_state_->src_import_cache.end(); ++it) {
++        if (it->in_flight_refs == 0 &&
++            (lru_it == copy_state_->src_import_cache.end() ||
++             it->last_used_seq < lru_it->last_used_seq)) {
++          lru_it = it;
++        }
++      }
++      if (lru_it != copy_state_->src_import_cache.end()) {
++        if (lru_it->view != VK_NULL_HANDLE &&
++            copy_info->procs.vkDestroyImageView) {
++          copy_info->procs.vkDestroyImageView(vk_dev->act_dev, lru_it->view,
++                                              nullptr);
++        }
++        CleanupDmabufImport(vk_dev->act_dev, copy_info->procs, &lru_it->img,
++                            lru_it->mem);
++        copy_state_->src_import_cache.erase(lru_it);
++      }
++    }
++    if (copy_state_->src_import_cache.size() <
++        VulkanEncodeCopyState::kMaxCachedSrcImports) {
++      CachedSrcImport new_entry;
++      new_entry.mailbox = *si_mailbox;
++      new_entry.coded_size = frame->coded_size();
++      new_entry.vk_format = src_vk_format;
++      new_entry.is_rgb_compute = is_rgb_compute;
++      new_entry.disjoint = out_disjoint;
++      new_entry.img = slot.src_img;
++      new_entry.mem[0] = slot.src_mem[0];
++      new_entry.mem[1] = slot.src_mem[1];
++      new_entry.view = slot.src_view;
++      new_entry.last_used_seq = ++copy_state_->src_import_seq;
++      new_entry.in_flight_refs = 1;
++      copy_state_->src_import_cache.push_back(new_entry);
++      slot.cached_src_mailbox = *si_mailbox;
++      slot.src_img = VK_NULL_HANDLE;
++      slot.src_mem[0] = VK_NULL_HANDLE;
++      slot.src_mem[1] = VK_NULL_HANDLE;
++      slot.src_view = VK_NULL_HANDLE;
++    }
++  }
++
 +  slot.input_frame = std::move(frame);
 +  slot.fence_already_signaled = false;
 +  slot.sync_fd =
@@ -2322,15 +2526,13 @@
 +  slot.in_flight = true;
 +
 +  if (slot.fence_already_signaled) {
-+    ReapEncodeCopySlot(vk_dev, copy_info->procs, slot, /*wait=*/false);
++    ReapEncodeCopySlot(vk_dev, copy_info->procs, copy_state_.get(), slot,
++                       /*wait=*/false);
 +  } else if (slot.sync_fd.is_valid()) {
-+    base::ScopedFD dup_fd(HANDLE_EINTR(dup(slot.sync_fd.get())));
-+    if (dup_fd.is_valid()) {
-+      VulkanVideoDevice::GetInstance()->WatchSyncFdReadable(
-+          std::move(dup_fd), base::SequencedTaskRunner::GetCurrentDefault(),
-+          base::BindOnce(&VulkanVideoEncodeAccelerator::OnCopySyncFdSignaled,
-+                         weak_factory_.GetWeakPtr()));
-+    }
++    VulkanVideoDevice::GetInstance()->WatchSyncFdReadable(
++        std::move(slot.sync_fd), base::SequencedTaskRunner::GetCurrentDefault(),
++        base::BindOnce(&VulkanVideoEncodeAccelerator::OnCopySyncFdSignaled,
++                       weak_factory_.GetWeakPtr()));
 +  }
 +  return true;
 +}
@@ -2348,7 +2550,8 @@
 +    return;
 +  }
 +  for (auto& slot : copy_state_->slots) {
-+    ReapEncodeCopySlot(vk_dev, copy_info->procs, slot, /*wait=*/false);
++    ReapEncodeCopySlot(vk_dev, copy_info->procs, copy_state_.get(), slot,
++                       /*wait=*/false);
 +  }
 +}
 +
@@ -2711,7 +2914,8 @@
 +    const auto* copy_info = VulkanVideoDevice::GetInstance()->GetCopyInfo();
 +    if (vk_dev && vk_dev->act_dev && copy_info && copy_info->procs_ready) {
 +      for (auto& slot : copy_state_->slots) {
-+        ReapEncodeCopySlot(vk_dev, copy_info->procs, slot, /*wait=*/true);
++        ReapEncodeCopySlot(vk_dev, copy_info->procs, copy_state_.get(), slot,
++                           /*wait=*/true);
 +      }
 +    }
 +  }
@@ -2830,7 +3034,8 @@
 +        vk_dev && vk_dev->act_dev && copy_info && copy_info->procs_ready;
 +    for (auto& slot : copy_state_->slots) {
 +      if (can_vk) {
-+        ReapEncodeCopySlot(vk_dev, copy_info->procs, slot, /*wait=*/true);
++        ReapEncodeCopySlot(vk_dev, copy_info->procs, copy_state_.get(), slot,
++                           /*wait=*/true);
 +      } else {
 +        slot.input_frame.reset();
 +        slot.in_flight = false;
@@ -2850,12 +3055,15 @@
 +      const auto* copy_info = VulkanVideoDevice::GetInstance()->GetCopyInfo();
 +      if (vk_dev && copy_info && copy_info->procs_ready) {
 +        for (auto& slot : copy_state_->slots) {
++          ReapEncodeCopySlot(vk_dev, copy_info->procs, copy_state_.get(), slot,
++                             /*wait=*/true);
 +          DestroyCopyCmdResources(vk_dev, copy_info->procs, slot.cmd_pool,
 +                                  slot.fence);
 +          slot.cmd_pool = VK_NULL_HANDLE;
 +          slot.cmd_buf = VK_NULL_HANDLE;
 +          slot.fence = VK_NULL_HANDLE;
 +        }
++        DestroySrcImportCache(vk_dev, copy_info->procs, copy_state_.get());
 +        DestroyComputePipeline(vk_dev, copy_info->procs, copy_state_.get());
 +      }
 +    }

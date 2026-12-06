@@ -1553,7 +1553,7 @@
 +#endif  // MEDIA_GPU_VULKAN_VULKAN_VIDEO_DECODER_H_
 --- /dev/null
 +++ b/media/gpu/vulkan/vulkan_video_decoder.cc
-@@ -0,0 +1,2643 @@
+@@ -0,0 +1,2696 @@
 +// Copyright 2026 The Vulcanium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -1638,7 +1638,8 @@
 +                              PFN_vkResetFences* out_reset,
 +                              PFN_vkQueueSubmit* out_submit,
 +                              PFN_vkGetFenceStatus* out_status,
-+                              PFN_vkDestroyFence* out_destroy) {
++                              PFN_vkDestroyFence* out_destroy,
++                              PFN_vkGetFenceFdKHR* out_get_fence_fd) {
 +  if (gl::GetGLImplementation() != gl::kGLImplementationEGLANGLE ||
 +      gl::GetANGLEImplementation() != gl::ANGLEImplementation::kVulkan) {
 +    return false;
@@ -1667,6 +1668,8 @@
 +      gdpa(vk_device, "vkGetFenceStatus"));
 +  auto pfn_destroy =
 +      reinterpret_cast<PFN_vkDestroyFence>(gdpa(vk_device, "vkDestroyFence"));
++  auto pfn_get_fence_fd =
++      reinterpret_cast<PFN_vkGetFenceFdKHR>(gdpa(vk_device, "vkGetFenceFdKHR"));
 +  if (!pfn_create || !pfn_reset || !pfn_submit || !pfn_status || !pfn_destroy) {
 +    return false;
 +  }
@@ -1678,6 +1681,7 @@
 +  *out_submit = pfn_submit;
 +  *out_status = pfn_status;
 +  *out_destroy = pfn_destroy;
++  *out_get_fence_fd = pfn_get_fence_fd;
 +  return true;
 +}
 +
@@ -1689,7 +1693,8 @@
 +                           PFN_vkResetFences pfn_reset,
 +                           PFN_vkQueueSubmit pfn_submit,
 +                           PFN_vkDestroyFence pfn_destroy,
-+                           VkFence recycled_fence) {
++                           VkFence recycled_fence,
++                           bool exportable_sync_fd) {
 +  if (dev == VK_NULL_HANDLE || queue == VK_NULL_HANDLE || !display ||
 +      !pfn_create || !pfn_reset || !pfn_submit || !pfn_destroy) {
 +    return VK_NULL_HANDLE;
@@ -1702,10 +1707,24 @@
 +    }
 +  }
 +  if (fence == VK_NULL_HANDLE) {
-+    VkFenceCreateInfo fci{.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
++    VkExportFenceCreateInfo export_ci{
++        .sType = VK_STRUCTURE_TYPE_EXPORT_FENCE_CREATE_INFO,
++        .handleTypes = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT,
++    };
++    VkFenceCreateInfo fci{
++        .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
++        .pNext = exportable_sync_fd ? &export_ci : nullptr,
++    };
 +    if (pfn_create(dev, &fci, nullptr, &fence) != VK_SUCCESS ||
 +        fence == VK_NULL_HANDLE) {
-+      return VK_NULL_HANDLE;
++      if (!exportable_sync_fd) {
++        return VK_NULL_HANDLE;
++      }
++      fci.pNext = nullptr;
++      if (pfn_create(dev, &fci, nullptr, &fence) != VK_SUCCESS ||
++          fence == VK_NULL_HANDLE) {
++        return VK_NULL_HANDLE;
++      }
 +    }
 +  }
 +  gl::LockVkQueueInANGLE(display);
@@ -1716,6 +1735,25 @@
 +    return VK_NULL_HANDLE;
 +  }
 +  return fence;
++}
++
++NO_SANITIZE("cfi") __attribute__((noinline))
++int ExportAngleVkFenceSyncFd(VkDevice dev,
++                             PFN_vkGetFenceFdKHR pfn_get_fence_fd,
++                             VkFence fence) {
++  if (dev == VK_NULL_HANDLE || !pfn_get_fence_fd || fence == VK_NULL_HANDLE) {
++    return -2;
++  }
++  VkFenceGetFdInfoKHR info{
++      .sType = VK_STRUCTURE_TYPE_FENCE_GET_FD_INFO_KHR,
++      .fence = fence,
++      .handleType = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT,
++  };
++  int fd = -1;
++  if (pfn_get_fence_fd(dev, &info, &fd) != VK_SUCCESS) {
++    return -2;
++  }
++  return fd;
 +}
 +
 +NO_SANITIZE("cfi") __attribute__((noinline))
@@ -1873,7 +1911,7 @@
 +          &angle_vk_device_, &angle_vk_queue_, &angle_display_,
 +          &pfn_angle_create_fence_, &pfn_angle_reset_fences_,
 +          &pfn_angle_queue_submit_, &pfn_angle_get_fence_status_,
-+          &pfn_angle_destroy_fence_);
++          &pfn_angle_destroy_fence_, &pfn_angle_get_fence_fd_);
 +    }
 +    static bool logged_sync = false;
 +    if (!logged_sync) {
@@ -1952,10 +1990,26 @@
 +      VkFence fence = SubmitAngleVkFence(
 +          angle_vk_device_, angle_vk_queue_, angle_display_,
 +          pfn_angle_create_fence_, pfn_angle_reset_fences_,
-+          pfn_angle_queue_submit_, pfn_angle_destroy_fence_, recycled);
++          pfn_angle_queue_submit_, pfn_angle_destroy_fence_, recycled,
++          pfn_angle_get_fence_fd_ != nullptr);
 +      if (fence != VK_NULL_HANDLE) {
 +        pending_angle_fences_.push_back(
 +            AnglePendingFence{fence, std::move(done_cb)});
++        if (pfn_angle_get_fence_fd_ && gpu_task_runner_) {
++          const int fd = ExportAngleVkFenceSyncFd(
++              angle_vk_device_, pfn_angle_get_fence_fd_, fence);
++          if (fd >= 0) {
++            VulkanVideoDevice::GetInstance()->WatchSyncFdReadable(
++                base::ScopedFD(fd), gpu_task_runner_,
++                base::BindOnce(&GpuSlotSync::PollPendingFencesOnGpuThread,
++                               scoped_refptr<GpuSlotSync>(this)));
++            return;
++          }
++          if (fd == -1) {
++            PollPendingFencesOnGpuThread();
++            return;
++          }
++        }
 +        ScheduleFencePollOnGpuThread(/*reset_backoff=*/true);
 +        return;
 +      }
@@ -2045,7 +2099,7 @@
 +    if (!pending_vk_fences_.empty() || !pending_angle_fences_.empty() ||
 +        pending_graphite_fences_.load(std::memory_order_acquire) > 0) {
 +      fence_poll_timer_.Start(
-+          FROM_HERE, base::Milliseconds(2 << poll_backoff_shift_),
++          FROM_HERE, base::Milliseconds(1 << poll_backoff_shift_),
 +          base::BindOnce(&GpuSlotSync::PollPendingFencesOnGpuThread,
 +                         base::Unretained(this)));
 +    }
@@ -2173,6 +2227,7 @@
 +  PFN_vkQueueSubmit pfn_angle_queue_submit_ = nullptr;
 +  PFN_vkGetFenceStatus pfn_angle_get_fence_status_ = nullptr;
 +  PFN_vkDestroyFence pfn_angle_destroy_fence_ = nullptr;
++  PFN_vkGetFenceFdKHR pfn_angle_get_fence_fd_ = nullptr;
 +  base::circular_deque<gpu::VulkanFenceHelper::FenceHandle> pending_vk_fences_;
 +  base::circular_deque<AnglePendingFence> pending_angle_fences_;
 +  std::vector<VkFence> free_angle_fences_;
@@ -3656,15 +3711,13 @@
 +    if (front_cmd.watch_armed) {
 +      return;
 +    }
-+    base::ScopedFD dup_fd(HANDLE_EINTR(dup(front_cmd.sync_fd.get())));
-+    if (dup_fd.is_valid()) {
-+      front_cmd.watch_armed = true;
-+      VulkanVideoDevice::GetInstance()->WatchSyncFdReadable(
-+          std::move(dup_fd), base::SequencedTaskRunner::GetCurrentDefault(),
-+          base::BindOnce(&VulkanVideoDecoder::OnSyncFdSignaled,
-+                         weak_factory_.GetWeakPtr()));
-+      return;
-+    }
++    front_cmd.watch_armed = true;
++    VulkanVideoDevice::GetInstance()->WatchSyncFdReadable(
++        std::move(front_cmd.sync_fd),
++        base::SequencedTaskRunner::GetCurrentDefault(),
++        base::BindOnce(&VulkanVideoDecoder::OnSyncFdSignaled,
++                       weak_factory_.GetWeakPtr()));
++    return;
 +  }
 +  if (!pending_emit_timer_.IsRunning()) {
 +    ++consecutive_busy_polls_;
