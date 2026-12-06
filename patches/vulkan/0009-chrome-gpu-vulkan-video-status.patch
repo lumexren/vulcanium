@@ -506,7 +506,7 @@
      // Feature map
      const featureLabelMap: Record<string, string> = {
        '2d_canvas': 'Canvas',
-@@ -699,24 +719,35 @@
+@@ -699,24 +719,33 @@
        'enabled_force_on': {'label': 'Force enabled', 'class': 'feature-green'},
      };
  
@@ -514,8 +514,6 @@
 +    // feature status card(s)
      featureStatusList.textContent = '';
 +    const featuresCard = createElem('div', {className: 'vk-card'});
-+    featuresCard.appendChild(
-+        createElem('div', {className: 'vk-card-title', textContent: 'Graphics Features'}));
 +
      for (const featureName in featureInfo.featureStatus) {
        const featureStatus = featureInfo.featureStatus[featureName]!;
@@ -548,7 +546,7 @@
          createElem(
              'span',
              statusInfo ? {
-@@ -731,6 +762,76 @@
+@@ -731,6 +760,76 @@
        ]));
      }
  
