@@ -1,7 +1,5 @@
 <div align="center">
 
-<img src="assets/icons/vulcanium.svg" alt="Vulcanium" width="96" />
-
 # Vulcanium
 
 Chromium with native Wayland Vulkan rendering and Vulkan Video Decoding / Encoding
