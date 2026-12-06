@@ -5,7 +5,7 @@ Chromium with native Wayland Vulkan rendering, Skia Graphite, native WebGPU, and
 [Latest Release](https://github.com/lumexren/vulcanium/releases/latest) · [Patches](patches/README.md) · [Hardware Report](https://github.com/lumexren/vulcanium/issues/new?template=hardware_report.yml) · [License (BSD-3-Clause)](LICENSE)
 
 > [!IMPORTANT]
-> I maintain this project solo and build all three browsers locally on my own machine. Because of that, Chromium version updates are planned for the end of each month. Bug fixes are exempt from this schedule and will be built and released on top of the current version as soon as they are resolved.
+> I maintain this project solo and build all three browsers locally on my own machine. Because of that, major Chromium version updates follow a monthly cadence and are released as soon as the first matching Ungoogled-Chromium and Helium versions are published. Bug fixes are exempt from this schedule and will be built and released on top of the current version as soon as they are resolved.
 
 ## Features
 
