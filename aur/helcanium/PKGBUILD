@@ -255,13 +255,9 @@ prepare() {
     _line="${_line%%#*}"
     _line="${_line//[[:space:]]/}"
     [[ -z "$_line" ]] && continue
-    [[ "$_line" == "branding/0001-vulcanium-branding.patch" ]] && continue
     msg2 "Applying Vulcanium patch: $_line"
     patch -Np1 -i "$_vpatch_dir/$_line"
   done < "$_vpatch_dir/series"
-
-  msg2 "Applying Helcanium branding patch"
-  patch -Np1 -i "$_vpatch_dir/branding/0003-helcanium-branding.patch"
 
   # Link to system tools required by the build
   mkdir -p third_party/node/linux/node-linux-x64/bin \
@@ -513,7 +509,6 @@ if (( ${#_disable_features[@]} > 0 )); then
   _flags+=("--disable-features=$(IFS=,; echo "${_disable_features[*]}")")
 fi
 
-export HELCANIUM_DESKTOP="helcanium.desktop"
 export HELIUM_DESKTOP="helcanium.desktop"
 export CHROME_DESKTOP="helcanium.desktop"
 export CHROME_VERSION_EXTRA="helcanium"

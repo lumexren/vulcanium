@@ -2,7 +2,6 @@
 # Paths are relative to patches/.
 
 # Branding
-branding/0001-vulcanium-branding.patch
 branding/0002-hide-unsafe-webgpu-bad-flag-banner.patch
 
 # Vulkan & ANGLE
