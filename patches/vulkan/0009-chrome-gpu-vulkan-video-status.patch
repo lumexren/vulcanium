@@ -1,30 +1,54 @@
 --- a/content/browser/resources/gpu/vulkan_info.ts
 +++ b/content/browser/resources/gpu/vulkan_info.ts
-@@ -4,6 +4,11 @@
+@@ -4,6 +4,34 @@
  
  import {VulkanInfo_Deserialize} from './vulkan_info.mojom-webui.js';
  
-+export interface VulkanVideoTableRow {
-+  description: string;
++export interface VulkanDashboardCodec {
++  codec: string;
++  decodeBadge: string;
++  encodeBadge: string;
++}
++
++export interface VulkanDashboardItem {
++  label: string;
++  sublabel?: string;
 +  value: string;
++  cssClass: string;
++}
++
++export interface VulkanVideoLogMessage {
++  header: string;
++  message: string;
++}
++
++export interface VulkanDashboardData {
++  device: string;
++  vulkanVersion: string;
++  vramTotal: string;
++  renderSync: string;
++  renderClass: string;
++  codecs: VulkanDashboardCodec[];
++  items: VulkanDashboardItem[];
 +}
 +
  export class VulkanInfo {
    private vulkanInfo_: Record<string, unknown>;
  
-@@ -86,6 +91,217 @@
+@@ -86,6 +114,379 @@
      return result;
    }
  
-+  getVulkanVideoTableRows(
++  getVulkanDashboardData(
 +      videoAcceleratorsInfo?:
 +          Array<{description: string, value: string|number|boolean}>,
-+      featureStatus?: Record<string, string>): VulkanVideoTableRow[] {
++      featureStatus?: Record<string, string>,
++      logMessages?: VulkanVideoLogMessage[]): VulkanDashboardData|null {
 +    const devices =
 +        this.vulkanInfo_['physicalDevices'] as Array<Record<string, unknown>> |
 +        undefined;
 +    if (!devices || devices.length === 0) {
-+      return [];
++      return null;
 +    }
 +
 +    const dev = devices[0]!;
@@ -46,15 +70,16 @@
 +    const hasYcbcr = Boolean(dev['featureSamplerYcbcrConversion']);
 +
 +    interface CodecCaps {
++      supported: boolean;
 +      maxPixels: number;
 +      maxRes: string;
 +      has10Bit: boolean;
 +    }
 +    const emptyCaps = (): Record<string, CodecCaps> => ({
-+      h264: {maxPixels: 0, maxRes: '', has10Bit: false},
-+      hevc: {maxPixels: 0, maxRes: '', has10Bit: false},
-+      vp9: {maxPixels: 0, maxRes: '', has10Bit: false},
-+      av1: {maxPixels: 0, maxRes: '', has10Bit: false},
++      h264: {supported: false, maxPixels: 0, maxRes: '', has10Bit: false},
++      hevc: {supported: false, maxPixels: 0, maxRes: '', has10Bit: false},
++      vp9: {supported: false, maxPixels: 0, maxRes: '', has10Bit: false},
++      av1: {supported: false, maxPixels: 0, maxRes: '', has10Bit: false},
 +    });
 +    const decCaps = emptyCaps();
 +    const encCaps = emptyCaps();
@@ -99,132 +124,292 @@
 +      }
 +    }
 +
-+    const formatCell = (supported: boolean, caps: CodecCaps): string => {
-+      if (!supported) {
-+        return 'Unavailable';
++    let computeProcsReady = false;
++    let nv12ModCount = '';
++    let firstNv12 = '';
++    let p010ModCount = '';
++    let firstP010 = '';
++    let vramTotalMib = '';
++
++    const parseProbedBlock = (block: string, targetMap: Record<string, CodecCaps>) => {
++      const re = /([a-z0-9_]+)=([01])\s+(\d+x\d+)/g;
++      let m: RegExpExecArray | null;
++      while ((m = re.exec(block)) !== null) {
++        const name = m[1]!;
++        const enabled = m[2] === '1';
++        const res = m[3]!;
++        let base = name;
++        let is10Bit = false;
++        if (name.endsWith('10')) {
++          base = name.slice(0, -2);
++          if (base.endsWith('_')) {
++            base = base.slice(0, -1);
++          }
++          is10Bit = true;
++        }
++        const cap = targetMap[base];
++        if (!cap || !enabled) {
++          continue;
++        }
++        cap.supported = true;
++        if (is10Bit) {
++          cap.has10Bit = true;
++        }
++        const parts = res.split('x');
++        const pixels = Number(parts[0]) * Number(parts[1]);
++        if (pixels >= cap.maxPixels) {
++          cap.maxPixels = pixels;
++          cap.maxRes = res;
++        }
 +      }
-+      let text = 'Hardware accelerated';
-+      if (caps.maxRes) {
-+        text += `, up to ${caps.maxRes} pixels`;
-+      }
-+      if (caps.has10Bit) {
-+        text += ' (8/10-bit)';
-+      }
-+      return text;
 +    };
++
++    for (const msgObj of logMessages ?? []) {
++      const msg = msgObj.message.trim();
++      if (!msg.startsWith('VulkanVideoDevice ')) {
++        continue;
++      }
++      if (msg.startsWith('VulkanVideoDevice copy queue ')) {
++        computeProcsReady = /compute_procs_ready=1/.test(msg);
++        nv12ModCount = /preferred_nv12_modifiers=(\d+)/.exec(msg)?.[1] ?? nv12ModCount;
++        firstNv12 = /first_nv12=(0x[0-9a-fA-F]+)/.exec(msg)?.[1] ?? firstNv12;
++        p010ModCount = /preferred_p010_modifiers=(\d+)/.exec(msg)?.[1] ?? p010ModCount;
++        firstP010 = /first_p010=(0x[0-9a-fA-F]+)/.exec(msg)?.[1] ?? firstP010;
++      } else if (msg.startsWith('VulkanVideoDevice probed capabilities:')) {
++        const decBlock = /decode\(([^)]+)\)/.exec(msg)?.[1];
++        if (decBlock) {
++          parseProbedBlock(decBlock, decCaps);
++        }
++        const encBlock = /encode\(([^)]+)\)/.exec(msg)?.[1];
++        if (encBlock) {
++          parseProbedBlock(encBlock, encCaps);
++        }
++      } else if (msg.startsWith('VulkanVideoDevice VRAM ')) {
++        const mib = /total=(\d+\s*MiB)/.exec(msg)?.[1];
++        if (mib) {
++          vramTotalMib = mib;
++        }
++      }
++    }
 +
 +    const hasDecQueue = 'VK_KHR_video_decode_queue' in exts;
 +    const hasEncQueue = 'VK_KHR_video_encode_queue' in exts;
 +
-+    const vDecQueues = queues
++    decCaps['h264']!.supported ||= hasDecQueue && 'VK_KHR_video_decode_h264' in exts;
++    decCaps['hevc']!.supported ||= hasDecQueue && 'VK_KHR_video_decode_h265' in exts;
++    decCaps['vp9']!.supported ||= hasDecQueue && 'VK_KHR_video_decode_vp9' in exts;
++    decCaps['av1']!.supported ||= hasDecQueue && 'VK_KHR_video_decode_av1' in exts;
++
++    encCaps['h264']!.supported ||= hasEncQueue && 'VK_KHR_video_encode_h264' in exts;
++    encCaps['hevc']!.supported ||= hasEncQueue && 'VK_KHR_video_encode_h265' in exts;
++    encCaps['av1']!.supported ||= hasEncQueue && 'VK_KHR_video_encode_av1' in exts;
++
++    const formatBadge = (caps: CodecCaps): string => {
++      if (!caps.supported) {
++        return '';
++      }
++      const resText = caps.maxRes ? caps.maxRes.replace('x', ' x ') : '';
++      const bitText = caps.has10Bit ? '10-bit' : '8-bit';
++      return resText ? `${resText} · ${bitText}` : bitText;
++    };
++
++    const codecs: VulkanDashboardCodec[] = [
++      {
++        codec: 'H.264',
++        decodeBadge: formatBadge(decCaps['h264']!),
++        encodeBadge: formatBadge(encCaps['h264']!),
++      },
++      {
++        codec: 'HEVC',
++        decodeBadge: formatBadge(decCaps['hevc']!),
++        encodeBadge: formatBadge(encCaps['hevc']!),
++      },
++      {
++        codec: 'VP9',
++        decodeBadge: formatBadge(decCaps['vp9']!),
++        encodeBadge: '',
++      },
++      {
++        codec: 'AV1',
++        decodeBadge: formatBadge(decCaps['av1']!),
++        encodeBadge: formatBadge(encCaps['av1']!),
++      },
++    ];
++
++    const fmtCount = (n: number): string =>
++        `${n} ${n === 1 ? 'queue' : 'queues'}`;
++    const decQfs = queues
 +        .map((q, idx) => ((q.queueFlags & 0x20) !== 0 ?
-+                              `Decode QF ${idx} (${q.queueCount})` :
++                              `QF ${idx} · ${fmtCount(q.queueCount)}` :
 +                              ''))
 +        .filter(Boolean);
-+    const vEncQueues = queues
++    const encQfs = queues
 +        .map((q, idx) => ((q.queueFlags & 0x40) !== 0 ?
-+                              `Encode QF ${idx} (${q.queueCount})` :
++                              `QF ${idx} · ${fmtCount(q.queueCount)}` :
 +                              ''))
 +        .filter(Boolean);
-+    const videoQueuesText = [...vDecQueues, ...vEncQueues].join(', ') ||
-+        'Unavailable';
 +
 +    const dedTransferIdx = queues.findIndex(
 +        q => (q.queueFlags & 0x4) !== 0 && (q.queueFlags & 0x1) === 0 &&
 +            (q.queueFlags & 0x2) === 0);
 +    const shTransferIdx = queues.findIndex(q => (q.queueFlags & 0x4) !== 0);
-+    const transferText = dedTransferIdx >= 0 ?
-+        `Dedicated QF ${dedTransferIdx} (${queues[dedTransferIdx]!.queueCount})` :
-+        (shTransferIdx >= 0 ?
-+             `Shared QF ${shTransferIdx} (${queues[shTransferIdx]!.queueCount})` :
-+             'Unavailable');
++    let transferSublabel: string | undefined;
++    let transferText = 'Unavailable';
++    let transferClass = 'feature-red';
++    if (dedTransferIdx >= 0) {
++      transferSublabel =
++          `QF ${dedTransferIdx} · ${fmtCount(queues[dedTransferIdx]!.queueCount)}`;
++      transferText = 'Dedicated';
++      transferClass = 'feature-green';
++    } else if (shTransferIdx >= 0) {
++      transferSublabel =
++          `QF ${shTransferIdx} · ${fmtCount(queues[shTransferIdx]!.queueCount)}`;
++      transferText = 'Shared';
++      transferClass = 'feature-yellow';
++    }
 +
 +    const dedComputeIdx = queues.findIndex(
 +        q => (q.queueFlags & 0x2) !== 0 && (q.queueFlags & 0x1) === 0);
 +    const shComputeIdx = queues.findIndex(q => (q.queueFlags & 0x2) !== 0);
-+    const computeText = dedComputeIdx >= 0 ?
-+        `Dedicated QF ${dedComputeIdx} (${queues[dedComputeIdx]!.queueCount})` :
-+        (shComputeIdx >= 0 ?
-+             `Shared QF ${shComputeIdx} (${queues[shComputeIdx]!.queueCount})` :
-+             'Unavailable');
++    let computeSublabel: string | undefined;
++    let computeText = 'Unavailable';
++    let computeClass = 'feature-gray';
++    if (dedComputeIdx >= 0) {
++      computeSublabel =
++          `QF ${dedComputeIdx} · ${fmtCount(queues[dedComputeIdx]!.queueCount)}`;
++      computeText = 'Dedicated';
++      computeClass = 'feature-green';
++    } else if (shComputeIdx >= 0) {
++      computeSublabel =
++          `QF ${shComputeIdx} · ${fmtCount(queues[shComputeIdx]!.queueCount)}`;
++      computeText = 'Shared';
++      computeClass = 'feature-yellow';
++    }
 +
 +    const graphiteStatus = featureStatus?.['skia_graphite'] ?? '';
 +    const vulkanStatus = featureStatus?.['vulkan'] ?? '';
-+    let renderPath = 'OpenGL / ANGLE';
++    const hasSyncFd = 'VK_KHR_external_fence_fd' in exts;
++    let renderBase = '';
 +    if (graphiteStatus.startsWith('enabled')) {
-+      renderPath = 'Skia Graphite (Dawn Vulkan)';
++      renderBase = 'Skia Graphite (Dawn Vulkan)';
 +    } else if (vulkanStatus.startsWith('enabled')) {
-+      renderPath = 'Ganesh Vulkan';
++      renderBase = 'Ganesh Vulkan';
 +    }
-+    if ('VK_KHR_external_fence_fd' in exts) {
-+      renderPath += ' + Sync FD';
-+    }
-+
-+    const zeroCopyCaps: string[] = [];
-+    if ('VK_EXT_image_drm_format_modifier' in exts) {
-+      zeroCopyCaps.push('DMA-BUF Modifiers');
-+    }
-+    if ('VK_KHR_external_fence_fd' in exts) {
-+      zeroCopyCaps.push('External Sync FD');
-+    }
-+    if (hasYcbcr) {
-+      zeroCopyCaps.push('YCbCr Sampler');
-+    }
-+    if ('VK_EXT_memory_budget' in exts) {
-+      zeroCopyCaps.push('VRAM Memory Budget');
++    let renderSync = 'OpenGL / ANGLE';
++    let renderClass = 'feature-red';
++    if (renderBase && hasSyncFd) {
++      renderSync = `${renderBase} + Sync FD`;
++      renderClass = 'feature-green';
++    } else if (renderBase) {
++      renderSync = `${renderBase} (no Sync FD)`;
++      renderClass = 'feature-yellow';
 +    }
 +
-+    return [
++    const hasDmabufMod = 'VK_EXT_image_drm_format_modifier' in exts;
++    const hasMemBudget = 'VK_EXT_memory_budget' in exts;
++
++    const items: VulkanDashboardItem[] = [
 +      {
-+        description: 'Device',
-+        value: apiVersion ? `${deviceName} (Vulkan ${apiVersion})` : deviceName,
-+      },
-+      {description: 'Render / Sync Path', value: renderPath},
-+      {description: 'Video Queues', value: videoQueuesText},
-+      {description: 'Transfer Queue', value: transferText},
-+      {description: 'Compute Queue (RGB->NV12)', value: computeText},
-+      {
-+        description: 'Zero-Copy & Memory',
-+        value: zeroCopyCaps.join(', ') || 'Unavailable',
-+      },
-+      {description: 'Vulkan Video Decoding', value: ''},
-+      {
-+        description: 'Decode H.264',
-+        value: formatCell(
-+            hasDecQueue && 'VK_KHR_video_decode_h264' in exts, decCaps['h264']!),
++        label: 'Video Decode Queue',
++        sublabel: decQfs.join(', ') || undefined,
++        value: decQfs.length > 0 ? 'Available' : 'Unavailable',
++        cssClass: decQfs.length > 0 ? 'feature-green' : 'feature-red',
 +      },
 +      {
-+        description: 'Decode HEVC',
-+        value: formatCell(
-+            hasDecQueue && 'VK_KHR_video_decode_h265' in exts, decCaps['hevc']!),
++        label: 'Video Encode Queue',
++        sublabel: encQfs.join(', ') || undefined,
++        value: encQfs.length > 0 ? 'Available' : 'Unavailable',
++        cssClass: encQfs.length > 0 ? 'feature-green' : 'feature-gray',
 +      },
 +      {
-+        description: 'Decode VP9',
-+        value: formatCell(
-+            hasDecQueue && 'VK_KHR_video_decode_vp9' in exts, decCaps['vp9']!),
++        label: 'Transfer Queue',
++        sublabel: transferSublabel,
++        value: transferText,
++        cssClass: transferClass,
 +      },
 +      {
-+        description: 'Decode AV1',
-+        value: formatCell(
-+            hasDecQueue && 'VK_KHR_video_decode_av1' in exts, decCaps['av1']!),
-+      },
-+      {description: 'Vulkan Video Encoding', value: ''},
-+      {
-+        description: 'Encode H.264',
-+        value: formatCell(
-+            hasEncQueue && 'VK_KHR_video_encode_h264' in exts, encCaps['h264']!),
++        label: 'Compute Queue',
++        sublabel: computeSublabel,
++        value: computeText,
++        cssClass: computeClass,
 +      },
 +      {
-+        description: 'Encode HEVC',
-+        value: formatCell(
-+            hasEncQueue && 'VK_KHR_video_encode_h265' in exts, encCaps['hevc']!),
-+      },
-+      {
-+        description: 'Encode AV1',
-+        value: formatCell(
-+            hasEncQueue && 'VK_KHR_video_encode_av1' in exts, encCaps['av1']!),
++        label: 'DMA-BUF Modifiers',
++        value: hasDmabufMod ? 'Supported' : 'Unavailable',
++        cssClass: hasDmabufMod ? 'feature-green' : 'feature-red',
 +      },
 +    ];
++    if (nv12ModCount) {
++      const n = Number(nv12ModCount);
++      let sublabel: string | undefined;
++      let val = 'None';
++      let cls = 'feature-red';
++      if (n > 0 && firstNv12 && firstNv12 !== '0x0') {
++        sublabel = `${n} ${n === 1 ? 'modifier' : 'modifiers'}`;
++        val = 'Tiled';
++        cls = 'feature-green';
++      } else if (n > 0) {
++        sublabel = `${n} ${n === 1 ? 'modifier' : 'modifiers'}`;
++        val = 'Linear';
++        cls = 'feature-yellow';
++      }
++      items.push({label: 'NV12 Modifiers', sublabel, value: val, cssClass: cls});
++    }
++    if (p010ModCount) {
++      const n = Number(p010ModCount);
++      let sublabel: string | undefined;
++      let val = 'None';
++      let cls = 'feature-yellow';
++      if (n > 0 && firstP010 && firstP010 !== '0x0') {
++        sublabel = `${n} ${n === 1 ? 'modifier' : 'modifiers'}`;
++        val = 'Tiled';
++        cls = 'feature-green';
++      } else if (n > 0) {
++        sublabel = `${n} ${n === 1 ? 'modifier' : 'modifiers'}`;
++        val = 'Linear';
++        cls = 'feature-yellow';
++      }
++      items.push({label: 'P010 Modifiers', sublabel, value: val, cssClass: cls});
++    }
++    items.push(
++        {
++          label: 'External Sync FD',
++          value: hasSyncFd ? 'Supported' : 'Unavailable',
++          cssClass: hasSyncFd ? 'feature-green' : 'feature-yellow',
++        },
++        {
++          label: 'YCbCr Sampler',
++          value: hasYcbcr ? 'Supported' : 'Unavailable',
++          cssClass: hasYcbcr ? 'feature-green' : 'feature-red',
++        },
++        {
++          label: 'RGB->NV12 Shader',
++          value: computeProcsReady ?
++              'Ready' :
++              (dedComputeIdx >= 0 || shComputeIdx >= 0 ? 'Available' :
++                                                         'CPU fallback'),
++          cssClass: computeProcsReady || dedComputeIdx >= 0 ||
++                  shComputeIdx >= 0 ?
++              'feature-green' :
++              'feature-yellow',
++        },
++        {
++          label: 'VRAM Memory Budget',
++          sublabel: vramTotalMib || undefined,
++          value: hasMemBudget ? 'Available' : 'Unavailable',
++          cssClass: hasMemBudget ? 'feature-green' : 'feature-yellow',
++        },
++    );
++
++    return {
++      device: deviceName,
++      vulkanVersion: apiVersion,
++      vramTotal: vramTotalMib,
++      renderSync,
++      renderClass,
++      codecs,
++      items,
++    };
 +  }
 +
    toString(): string {
@@ -232,20 +417,61 @@
    }
 --- a/content/browser/resources/gpu/info_view.ts
 +++ b/content/browser/resources/gpu/info_view.ts
-@@ -306,6 +306,7 @@
-   displayInfo: ['Display(s) Information', 'div'],
-   videoAccelerationInfo: ['Video Acceleration Information', 'div'],
-   vulkanInfo: ['Vulkan Information', 'div'],
-+  vulkanVideoStatus: ['Vulkan Video Information', 'div'],
-   devicePerfInfo: ['Device Performance Information', 'div'],
+@@ -9,6 +9,7 @@
+ import {getTemplate} from './info_view.html.js';
+ // <if expr="enable_vulkan">
+ import {VulkanInfo} from './vulkan_info.js';
++import type {VulkanDashboardData} from './vulkan_info.js';
+ // </if>
+ 
+ /**
+@@ -295,7 +296,7 @@
+ }
+ 
+ const kSections = {
+-  featureStatus: ['Graphics Feature Status', 'ul'],
++  featureStatus: ['Graphics Feature Status', 'div'],
+   clientInfo: ['Version Information', 'div'],
+   basicInfo: ['Driver Information', 'div'],
+   workarounds: ['Driver Bug Workarounds', 'ul'],
+@@ -310,7 +311,7 @@
    diagnostics: ['Diagnostics', 'div'],
    basicInfoForHardwareGpu: ['Driver Information for Hardware GPU', 'div'],
-@@ -578,14 +579,23 @@
-       this.updateSectionTable_(sections.diagnostics, gpuInfo.diagnostics);
- 
-       // <if expr="enable_vulkan">
+   featureStatusForHardwareGpu:
+-      ['Graphics Feature Status for Hardware GPU', 'ul'],
++      ['Graphics Feature Status for Hardware GPU', 'div'],
+   workaroundsForHardwareGpu: ['Driver Bug Workarounds for Hardware GPU', 'ul'],
+   problemsForHardwareGpu: ['Problems Detected for Hardware GPU', 'ul'],
+   logMessages: ['Log Messages', 'ul'],
+@@ -532,10 +533,25 @@
+     if (gpuInfo) {
+       // Not using jstemplate here for blocklist status because we construct
+       // href from data, which jstemplate can't seem to do.
++      // <if expr="enable_vulkan">
 +      const parsedVulkanInfo =
 +          gpuInfo.vulkanInfo ? new VulkanInfo(gpuInfo.vulkanInfo) : null;
++      const vulkanDashboard = parsedVulkanInfo ?
++          parsedVulkanInfo.getVulkanDashboardData(
++              gpuInfo.videoAcceleratorsInfo,
++              gpuInfo.featureStatus?.featureStatus,
++              browserBridge.logMessages) :
++          null;
++      // </if>
++
+       if (gpuInfo.featureStatus) {
++        let dashboardArg: VulkanDashboardData|null = null;
++        // <if expr="enable_vulkan">
++        dashboardArg = vulkanDashboard;
++        // </if>
+         this.appendFeatureInfo_(
+             gpuInfo.featureStatus, sections.featureStatus.list,
+-            sections.problems, sections.workarounds);
++            sections.problems, sections.workarounds, dashboardArg);
+       } else {
+         sections.featureStatus.list.textContent = '';
+         sections.problems.list.hidden = true;
+@@ -580,12 +596,12 @@
+       // <if expr="enable_vulkan">
        this.setTable_(
            sections.vulkanInfo,
 -          gpuInfo.vulkanInfo ? [{
@@ -257,24 +483,253 @@
            }] :
 -                               []);
 +                             []);
-+      this.updateSectionTable_(
-+          sections.vulkanVideoStatus,
-+          parsedVulkanInfo ?
-+              parsedVulkanInfo.getVulkanVideoTableRows(
-+                  gpuInfo.videoAcceleratorsInfo,
-+                  gpuInfo.featureStatus?.featureStatus) :
-+              []);
        // </if>
        this.setTable_(sections.devicePerfInfo, gpuInfo.devicePerfInfo);
      } else {
-@@ -594,6 +604,10 @@
-       sections.featureStatus.list.textContent = '';
-       sections.problems.div.hidden = true;
-       sections.dawnInfo.div.hidden = true;
-+      // <if expr="enable_vulkan">
-+      sections.vulkanVideoStatus.div.hidden = true;
-+      sections.vulkanVideoStatus.list.textContent = '';
-+      // </if>
+@@ -599,6 +615,9 @@
+     // Log messages
+     sections.logMessages.list.textContent = '';
+     browserBridge.logMessages.forEach(messageObj => {
++      if (messageObj.message.trim().startsWith('VulkanVideoDevice ')) {
++        return;
++      }
+       sections.logMessages.list.appendChild(
+           createElem('li', `${messageObj.header}: ${messageObj.message}`));
+     });
+@@ -641,7 +660,8 @@
+ 
+   private appendFeatureInfo_(
+       featureInfo: FeatureStatus, featureStatusList: HTMLElement,
+-      problems: Section, workarounds: Section) {
++      problems: Section, workarounds: Section,
++      vulkanDashboard?: VulkanDashboardData|null) {
+     // Feature map
+     const featureLabelMap: Record<string, string> = {
+       '2d_canvas': 'Canvas',
+@@ -699,24 +719,35 @@
+       'enabled_force_on': {'label': 'Force enabled', 'class': 'feature-green'},
+     };
+ 
+-    // feature status list
++    // feature status card(s)
+     featureStatusList.textContent = '';
++    const featuresCard = createElem('div', {className: 'vk-card'});
++    featuresCard.appendChild(
++        createElem('div', {className: 'vk-card-title', textContent: 'Graphics Features'}));
++
+     for (const featureName in featureInfo.featureStatus) {
+       const featureStatus = featureInfo.featureStatus[featureName]!;
+-
+       const label = featureLabelMap[featureName];
+       if (!label) {
+         console.info('Missing featureLabel for', featureName);
+       }
+-
+       const statusInfo = statusMap[featureStatus];
+       if (!statusInfo) {
+         console.info('Missing status for ', featureStatus);
+       }
++      const labelEl = featureName === 'vulkan' &&
++              vulkanDashboard?.vulkanVersion ?
++          createElem('span', {className: 'vk-label-group'}, [
++            createElem('span', {textContent: label ?? featureName}),
++            createElem('span', {
++              className: 'vk-muted',
++              textContent: vulkanDashboard.vulkanVersion,
++            }),
++          ]) :
++          createElem('span', {textContent: label ?? featureName});
+ 
+-      featureStatusList.appendChild(createLi({}, [
+-        createElem('span', `${label}: `),
+-
++      featuresCard.appendChild(createElem('div', {className: 'vk-row'}, [
++        labelEl,
+         createElem(
+             'span',
+             statusInfo ? {
+@@ -731,6 +762,76 @@
+       ]));
      }
  
-     // Log messages
++    if (vulkanDashboard) {
++      const dashboard = createElem('div', {className: 'vk-dashboard'});
++
++      const vkCard = createElem('div', {className: 'vk-card'});
++      vkCard.appendChild(
++          createElem('div', {className: 'vk-card-title vk-card-title-cols'}, [
++            createElem('span', {textContent: 'Vulkan Video Codecs'}),
++            createElem('div', {className: 'vk-badges'}, [
++              createElem('span', {className: 'vk-col-hdr', textContent: 'Decode'}),
++              createElem('span', {className: 'vk-col-hdr', textContent: 'Encode'}),
++            ]),
++          ]));
++      for (const c of vulkanDashboard.codecs) {
++        const badges: HTMLElement[] = [
++          c.decodeBadge ?
++              createElem('span', {
++                className: 'vk-badge vk-badge-green',
++                textContent: 'Available',
++                title: c.decodeBadge,
++              }) :
++              createElem('span', {
++                className: 'vk-badge vk-badge-muted',
++                textContent: 'Unavailable',
++              }),
++          c.encodeBadge ?
++              createElem('span', {
++                className: 'vk-badge vk-badge-green',
++                textContent: 'Available',
++                title: c.encodeBadge,
++              }) :
++              createElem('span', {
++                className: 'vk-badge vk-badge-muted',
++                textContent: 'Unavailable',
++              }),
++        ];
++        vkCard.appendChild(createElem('div', {className: 'vk-row'}, [
++          createElem('span', {textContent: c.codec}),
++          createElem('div', {className: 'vk-badges'}, badges),
++        ]));
++      }
++
++      vkCard.appendChild(createElem('div', {
++        className: 'vk-card-title vk-card-title-spaced',
++        textContent: 'Queues & Zero-Copy',
++      }));
++      for (const item of vulkanDashboard.items) {
++        const itemLabel = item.sublabel ?
++            createElem('span', {className: 'vk-label-group'}, [
++              createElem('span', {textContent: item.label}),
++              createElem('span', {
++                className: 'vk-muted',
++                textContent: item.sublabel,
++              }),
++            ]) :
++            createElem('span', {textContent: item.label});
++        vkCard.appendChild(createElem('div', {className: 'vk-row'}, [
++          itemLabel,
++          createElem('span', {textContent: item.value, className: item.cssClass}),
++        ]));
++      }
++
++      const cards = createElem('div', {className: 'vk-cards'});
++      cards.appendChild(featuresCard);
++      cards.appendChild(vkCard);
++      dashboard.appendChild(cards);
++      featureStatusList.appendChild(dashboard);
++    } else {
++      featureStatusList.appendChild(featuresCard);
++    }
++
+     // problems list
+     this.updateSectionList_(
+         problems, featureInfo.problems,
+--- a/content/browser/resources/gpu/info_view.html
++++ b/content/browser/resources/gpu/info_view.html
+@@ -102,6 +102,105 @@
+     width: 75%;
+   }
+ 
++  .vk-dashboard {
++    --vk-green: #1a7f37;
++    --vk-yellow: #9a6700;
++    --vk-red: #cf222e;
++    max-width: 1140px;
++    margin-top: 6px;
++  }
++  @media (prefers-color-scheme: dark) {
++    .vk-dashboard {
++      --vk-green: #3fb950;
++      --vk-yellow: #d29922;
++      --vk-red: #f85149;
++    }
++  }
++  .vk-dashboard .feature-green {
++    color: var(--vk-green);
++  }
++  .vk-dashboard .feature-yellow {
++    color: var(--vk-yellow);
++  }
++  .vk-dashboard .feature-red {
++    color: var(--vk-red);
++  }
++  .vk-muted {
++    opacity: 0.6;
++    font-size: 11.5px;
++  }
++  .vk-label-group {
++    display: inline-flex;
++    align-items: baseline;
++    gap: 6px;
++  }
++  .vk-cards {
++    display: grid;
++    grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
++    gap: 16px 28px;
++    align-items: start;
++  }
++  .vk-card {
++    padding: 0;
++    background: transparent;
++  }
++  .vk-card-title {
++    font-size: 11px;
++    font-weight: 600;
++    text-transform: uppercase;
++    letter-spacing: 0.04em;
++    opacity: 0.65;
++    padding-bottom: 4px;
++    margin-bottom: 3px;
++    border-bottom: 1px solid rgba(128, 128, 128, 0.2);
++  }
++  .vk-card-title-spaced {
++    margin-top: 12px;
++  }
++  .vk-card-title-cols {
++    display: flex;
++    justify-content: space-between;
++    align-items: center;
++    gap: 12px;
++  }
++  .vk-col-hdr {
++    text-align: center;
++  }
++  .vk-row {
++    display: flex;
++    justify-content: space-between;
++    align-items: center;
++    gap: 12px;
++    padding: 3px 0;
++    border-bottom: 1px solid rgba(128, 128, 128, 0.10);
++    font-variant-numeric: tabular-nums;
++  }
++  .vk-row:last-child {
++    border-bottom: none;
++  }
++  .vk-badges {
++    display: grid;
++    grid-template-columns: 92px 92px;
++    gap: 8px;
++    align-items: center;
++  }
++  .vk-badge {
++    padding: 1px 6px;
++    border-radius: 4px;
++    font-size: 11.5px;
++    text-align: center;
++    box-sizing: border-box;
++    white-space: nowrap;
++  }
++  .vk-badge-green {
++    background: rgba(63, 185, 80, 0.12);
++    color: var(--vk-green);
++  }
++  .vk-badge-muted {
++    background: rgba(128, 128, 128, 0.08);
++    opacity: 0.5;
++  }
++
+   /*
+   This class is used to show text that is only available
+   when the user copies text or downloads the report to a file.
