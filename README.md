@@ -33,17 +33,18 @@ Full guides and reference pages are available on the [GitHub Wiki](https://githu
 
 Prebuilt portable `x86_64` binaries (`-bin`) and source packages are available on the AUR:
 
-| Variant | Base | AUR Packages | Profile & User Flags |
-| :--- | :--- | :--- | :--- |
-| **Vulcanium** | Chromium | [`vulcanium`](https://aur.archlinux.org/packages/vulcanium) / [`vulcanium-bin`](https://aur.archlinux.org/packages/vulcanium-bin) | `~/.config/chromium` · `~/.config/vulcanium-flags.conf` |
-| **Ungoogled Vulcanium** | ungoogled-chromium | [`ungoogled-vulcanium`](https://aur.archlinux.org/packages/ungoogled-vulcanium) / [`ungoogled-vulcanium-bin`](https://aur.archlinux.org/packages/ungoogled-vulcanium-bin) | `~/.config/chromium` · `~/.config/vulcanium-flags.conf` |
-| **Helcanium** | Helium | [`helcanium`](https://aur.archlinux.org/packages/helcanium) / [`helcanium-bin`](https://aur.archlinux.org/packages/helcanium-bin) | `~/.config/net.imput.helium` · `~/.config/helcanium-flags.conf` |
+| Variant | Base | AUR Packages |
+| :--- | :--- | :--- |
+| **Vulcanium** | Chromium | [vulcanium](https://aur.archlinux.org/packages/vulcanium), [vulcanium-bin](https://aur.archlinux.org/packages/vulcanium-bin) |
+| **Ungoogled Vulcanium** | ungoogled-chromium | [ungoogled-vulcanium](https://aur.archlinux.org/packages/ungoogled-vulcanium), [ungoogled-vulcanium-bin](https://aur.archlinux.org/packages/ungoogled-vulcanium-bin) |
+| **Helcanium** | Helium | [helcanium](https://aur.archlinux.org/packages/helcanium), [helcanium-bin](https://aur.archlinux.org/packages/helcanium-bin) |
 
 ```bash
 paru -S vulcanium-bin   # or ungoogled-vulcanium-bin / helcanium-bin
 ```
 
-`vulcanium` and `ungoogled-vulcanium` share `~/.config/chromium` and conflict with `chromium`, `ungoogled-chromium`, and each other. `helcanium` shares `~/.config/net.imput.helium`, conflicts with `helium-browser` (`helium-browser-bin`, `helium-browser-beta-bin`), and can be installed alongside `vulcanium` / `ungoogled-vulcanium`.
+- `vulcanium` and `ungoogled-vulcanium` share `~/.config/chromium` and `~/.config/vulcanium-flags.conf`, and conflict with `chromium`, `ungoogled-chromium`, and each other.
+- `helcanium` uses `~/.config/net.imput.helium` and `~/.config/helcanium-flags.conf`, conflicts with `helium-browser` (`helium-browser-bin`, `helium-browser-beta-bin`), and can be installed alongside `vulcanium` or `ungoogled-vulcanium`.
 
 ## Build
 
