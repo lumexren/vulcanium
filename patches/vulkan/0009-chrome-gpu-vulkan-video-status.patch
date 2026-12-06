@@ -1,43 +1,30 @@
 --- a/content/browser/resources/gpu/vulkan_info.ts
 +++ b/content/browser/resources/gpu/vulkan_info.ts
-@@ -4,6 +4,24 @@
+@@ -4,6 +4,11 @@
  
  import {VulkanInfo_Deserialize} from './vulkan_info.mojom-webui.js';
  
-+export interface VulkanVideoCodecRow {
-+  codec: string;
-+  decode: string;
-+  decodeClass: string;
-+  encode: string;
-+  encodeClass: string;
-+}
-+
-+export interface VulkanVideoDetailRow {
++export interface VulkanVideoTableRow {
 +  description: string;
 +  value: string;
-+}
-+
-+export interface VulkanVideoSummary {
-+  codecs: VulkanVideoCodecRow[];
-+  details: VulkanVideoDetailRow[];
 +}
 +
  export class VulkanInfo {
    private vulkanInfo_: Record<string, unknown>;
  
-@@ -86,6 +104,233 @@
+@@ -86,6 +91,217 @@
      return result;
    }
  
-+  getVulkanVideoSummary(
++  getVulkanVideoTableRows(
 +      videoAcceleratorsInfo?:
 +          Array<{description: string, value: string|number|boolean}>,
-+      featureStatus?: Record<string, string>): VulkanVideoSummary {
++      featureStatus?: Record<string, string>): VulkanVideoTableRow[] {
 +    const devices =
 +        this.vulkanInfo_['physicalDevices'] as Array<Record<string, unknown>> |
 +        undefined;
 +    if (!devices || devices.length === 0) {
-+      return {codecs: [], details: []};
++      return [];
 +    }
 +
 +    const dev = devices[0]!;
@@ -45,6 +32,7 @@
 +        (dev['properties'] as Record<string, unknown> | undefined) ?? {};
 +    const deviceName = (props['deviceName'] as string | undefined) ?? 'Vulkan GPU';
 +    const apiVersion =
++        (props['apiVersion'] as string | undefined) ??
 +        (this.vulkanInfo_['usedApiVersion'] as string | undefined) ??
 +        (this.vulkanInfo_['apiVersion'] as string | undefined) ??
 +        '';
@@ -117,7 +105,7 @@
 +      }
 +      let text = 'Hardware accelerated';
 +      if (caps.maxRes) {
-+        text += ` · up to ${caps.maxRes}`;
++        text += `, up to ${caps.maxRes} pixels`;
 +      }
 +      if (caps.has10Bit) {
 +        text += ' (8/10-bit)';
@@ -127,58 +115,6 @@
 +
 +    const hasDecQueue = 'VK_KHR_video_decode_queue' in exts;
 +    const hasEncQueue = 'VK_KHR_video_encode_queue' in exts;
-+
-+    const codecs: VulkanVideoCodecRow[] = [
-+      {
-+        codec: 'H.264',
-+        decode: formatCell(
-+            hasDecQueue && 'VK_KHR_video_decode_h264' in exts, decCaps['h264']!),
-+        decodeClass: hasDecQueue && 'VK_KHR_video_decode_h264' in exts ?
-+            'feature-green' :
-+            '',
-+        encode: formatCell(
-+            hasEncQueue && 'VK_KHR_video_encode_h264' in exts, encCaps['h264']!),
-+        encodeClass: hasEncQueue && 'VK_KHR_video_encode_h264' in exts ?
-+            'feature-green' :
-+            '',
-+      },
-+      {
-+        codec: 'HEVC',
-+        decode: formatCell(
-+            hasDecQueue && 'VK_KHR_video_decode_h265' in exts, decCaps['hevc']!),
-+        decodeClass: hasDecQueue && 'VK_KHR_video_decode_h265' in exts ?
-+            'feature-green' :
-+            '',
-+        encode: formatCell(
-+            hasEncQueue && 'VK_KHR_video_encode_h265' in exts, encCaps['hevc']!),
-+        encodeClass: hasEncQueue && 'VK_KHR_video_encode_h265' in exts ?
-+            'feature-green' :
-+            '',
-+      },
-+      {
-+        codec: 'VP9',
-+        decode: formatCell(
-+            hasDecQueue && 'VK_KHR_video_decode_vp9' in exts, decCaps['vp9']!),
-+        decodeClass: hasDecQueue && 'VK_KHR_video_decode_vp9' in exts ?
-+            'feature-green' :
-+            '',
-+        encode: '—',
-+        encodeClass: '',
-+      },
-+      {
-+        codec: 'AV1',
-+        decode: formatCell(
-+            hasDecQueue && 'VK_KHR_video_decode_av1' in exts, decCaps['av1']!),
-+        decodeClass: hasDecQueue && 'VK_KHR_video_decode_av1' in exts ?
-+            'feature-green' :
-+            '',
-+        encode: formatCell(
-+            hasEncQueue && 'VK_KHR_video_encode_av1' in exts, encCaps['av1']!),
-+        encodeClass: hasEncQueue && 'VK_KHR_video_encode_av1' in exts ?
-+            'feature-green' :
-+            '',
-+      },
-+    ];
 +
 +    const vDecQueues = queues
 +        .map((q, idx) => ((q.queueFlags & 0x20) !== 0 ?
@@ -238,7 +174,7 @@
 +      zeroCopyCaps.push('VRAM Memory Budget');
 +    }
 +
-+    const details: VulkanVideoDetailRow[] = [
++    return [
 +      {
 +        description: 'Device',
 +        value: apiVersion ? `${deviceName} (Vulkan ${apiVersion})` : deviceName,
@@ -249,11 +185,46 @@
 +      {description: 'Compute Queue (RGB->NV12)', value: computeText},
 +      {
 +        description: 'Zero-Copy & Memory',
-+        value: zeroCopyCaps.join(' · ') || 'Unavailable',
++        value: zeroCopyCaps.join(', ') || 'Unavailable',
++      },
++      {description: 'Vulkan Video Decoding', value: ''},
++      {
++        description: 'Decode H.264',
++        value: formatCell(
++            hasDecQueue && 'VK_KHR_video_decode_h264' in exts, decCaps['h264']!),
++      },
++      {
++        description: 'Decode HEVC',
++        value: formatCell(
++            hasDecQueue && 'VK_KHR_video_decode_h265' in exts, decCaps['hevc']!),
++      },
++      {
++        description: 'Decode VP9',
++        value: formatCell(
++            hasDecQueue && 'VK_KHR_video_decode_vp9' in exts, decCaps['vp9']!),
++      },
++      {
++        description: 'Decode AV1',
++        value: formatCell(
++            hasDecQueue && 'VK_KHR_video_decode_av1' in exts, decCaps['av1']!),
++      },
++      {description: 'Vulkan Video Encoding', value: ''},
++      {
++        description: 'Encode H.264',
++        value: formatCell(
++            hasEncQueue && 'VK_KHR_video_encode_h264' in exts, encCaps['h264']!),
++      },
++      {
++        description: 'Encode HEVC',
++        value: formatCell(
++            hasEncQueue && 'VK_KHR_video_encode_h265' in exts, encCaps['hevc']!),
++      },
++      {
++        description: 'Encode AV1',
++        value: formatCell(
++            hasEncQueue && 'VK_KHR_video_encode_av1' in exts, encCaps['av1']!),
 +      },
 +    ];
-+
-+    return {codecs, details};
 +  }
 +
    toString(): string {
@@ -269,7 +240,7 @@
    devicePerfInfo: ['Device Performance Information', 'div'],
    diagnostics: ['Diagnostics', 'div'],
    basicInfoForHardwareGpu: ['Driver Information for Hardware GPU', 'div'],
-@@ -578,14 +579,58 @@
+@@ -578,14 +579,23 @@
        this.updateSectionTable_(sections.diagnostics, gpuInfo.diagnostics);
  
        // <if expr="enable_vulkan">
@@ -286,52 +257,17 @@
            }] :
 -                               []);
 +                             []);
-+      this.updateSection_(sections.vulkanVideoStatus, () => {
-+        if (!parsedVulkanInfo) {
-+          return false;
-+        }
-+        const summary = parsedVulkanInfo.getVulkanVideoSummary(
-+            gpuInfo.videoAcceleratorsInfo,
-+            gpuInfo.featureStatus?.featureStatus);
-+        if (summary.codecs.length === 0) {
-+          return false;
-+        }
-+
-+        const table = createElem('table', {});
-+        const thead = createElem('thead', {}, [
-+          createElem('tr', {}, [
-+            createElem('th', {textContent: 'Codec'}),
-+            createElem('th', {textContent: 'Decode'}),
-+            createElem('th', {textContent: 'Encode'}),
-+          ]),
-+        ]);
-+        const tbody = createElem('tbody', {});
-+        for (const row of summary.codecs) {
-+          tbody.appendChild(createElem('tr', {}, [
-+            createElem('td', {textContent: row.codec}),
-+            createElem(
-+                'td',
-+                row.decodeClass ?
-+                    {textContent: row.decode, className: row.decodeClass} :
-+                    {textContent: row.decode}),
-+            createElem(
-+                'td',
-+                row.encodeClass ?
-+                    {textContent: row.encode, className: row.encodeClass} :
-+                    {textContent: row.encode}),
-+          ]));
-+        }
-+        table.appendChild(thead);
-+        table.appendChild(tbody);
-+        sections.vulkanVideoStatus.list.appendChild(table);
-+        sections.vulkanVideoStatus.list.appendChild(
-+            createInfoTable(summary.details));
-+        return true;
-+      });
++      this.updateSectionTable_(
++          sections.vulkanVideoStatus,
++          parsedVulkanInfo ?
++              parsedVulkanInfo.getVulkanVideoTableRows(
++                  gpuInfo.videoAcceleratorsInfo,
++                  gpuInfo.featureStatus?.featureStatus) :
++              []);
        // </if>
        this.setTable_(sections.devicePerfInfo, gpuInfo.devicePerfInfo);
      } else {
-@@ -594,6 +639,10 @@
+@@ -594,6 +604,10 @@
        sections.featureStatus.list.textContent = '';
        sections.problems.div.hidden = true;
        sections.dawnInfo.div.hidden = true;
