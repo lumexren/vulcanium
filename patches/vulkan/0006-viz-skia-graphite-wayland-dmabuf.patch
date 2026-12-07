@@ -689,7 +689,7 @@
        factory->SupportsDrmModifiersFilter()) {
      CHECK(!filter_set);
      DCHECK(params.vulkan_implementation &&
-@@ -93,14 +103,7 @@
+@@ -93,14 +103,6 @@
      filter_set = true;
    }
  #endif  // BUILDFLAG(ENABLE_VULKAN)
@@ -701,7 +701,7 @@
 -    filter_set = true;
 -  }
 -#endif  // BUILDFLAG(SKIA_USE_DAWN) && BUILDFLAG(IS_CHROMEOS)
-+}
+ }
  
  } // namespace gpu::gpu_init_internal
  
