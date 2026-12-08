@@ -27,10 +27,10 @@ git fetch origin && git checkout master && git pull origin master
 
 ## 4. Create Categorized GitHub Release
 
-Create the release on `master` with all three `.pkg.tar.zst` assets and categorized notes following these formatting rules:
-- **Top line**: Use the plain Chromium version (`Chromium <VER> with ...`) — no `-<REL>` suffix and no `(vulcanium, ungoogled-vulcanium, and helcanium)` parenthetical.
-- **Categories**: `Base & Packaging`, `chrome://gpu Dashboard`, `Skia Graphite & WebGPU`, `Vulkan Video Decode`, `Vulkan Video Encode`, `Wayland & Vulkan`, `Documentation & Tooling`.
-- **Bullets**: Cover all changes with **one short, direct bullet per change** (e.g. `Updated to Chromium <VER>.`, `Dropped C++ branding patches.`) — no trailing explanatory clauses, no AUR package counts, and no SHA256 section unless explicitly requested.
+Create the release on `master` with all three `.pkg.tar.zst` assets and clean, readable release notes:
+- Group all changes under natural `###` category headings that fit the release (don't force fixed categories when they don't apply).
+- Use the plain Chromium version (`Chromium <VER>`) without `-<REL>` suffixes or package-variant parentheticals.
+- Keep each bullet short, direct, and scannable (one change per bullet, no trailing explanatory clauses, no AUR package counts, and no SHA256 sections unless requested).
 
 ```bash
 gh release create "v<VER>-<REL>" --target master --title "<VER>-<REL>" --notes-file - \
