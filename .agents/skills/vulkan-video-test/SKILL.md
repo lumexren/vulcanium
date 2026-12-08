@@ -18,18 +18,13 @@ Run the built-in smoke script to verify `patches/series` integrity and host `vul
 
 ## 2. Automated 30-Frame WebGPU + WebCodecs Timing Test
 
-Test both **GaneshVulkan** (default) and **SkiaGraphite** (`--enable-features=...,SkiaGraphite`) against a freshly built binary (e.g., `out/Release/chrome` or `vulcanium`):
+Run both **GaneshVulkan** and **SkiaGraphite** (`--enable-features=...,SkiaGraphite`) with one command (defaults to `build/vulcanium/src/chromium-<VER>/out/Release/chrome`, or pass a custom binary path):
 
-1. Create `/tmp/vtest-suite.html` that:
-   - Calls `navigator.gpu.requestAdapter()` and records `adapter.info`.
-   - Encodes 30 `640x360` frames via `VideoEncoder` (`codec: 'avc1.42001f'`, `hardwareAcceleration: 'prefer-hardware'`, `avc: { format: 'annexb' }`), measuring elapsed ms.
-   - Decodes all 30 chunks via `VideoDecoder` (`hardwareAcceleration: 'prefer-hardware'`), measuring elapsed ms.
-   - Logs `VTEST_RESULT: PASS [WebGPU:ok(...), Encode:ok(30chunks,<ms>ms), Decode:ok(30frames,<ms>ms)]`.
-2. Launch with default flags from `config/vulcanium-flags.conf` plus:
-   `--disable-features=VaapiVideoDecoder,VaapiVideoEncoder,VaapiVideoDecodeLinuxGL,VaapiOnNvidiaGPUs,AcceleratedVideoDecodeLinuxGL`
-   `--user-data-dir=/tmp/vtest-ganesh --no-first-run --enable-logging=stderr --vmodule='vulkan_video*=1'`
-   under `timeout 15s` in the active Wayland session (`WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR`).
-3. Repeat with `,SkiaGraphite` appended to `--enable-features` and `--user-data-dir=/tmp/vtest-graphite`.
+```bash
+./scripts/vulcanium-ctl.sh test --both
+# or single mode / custom binary:
+./scripts/vulcanium-ctl.sh test --ganesh /path/to/chrome
+```
 
 ## 3. Pass Criteria
 

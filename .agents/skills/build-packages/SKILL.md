@@ -8,57 +8,36 @@ description: >-
 
 # Package Build & Incremental Rebuild Runbook
 
-## 1. Prepare Release `makepkg` Config
+Use `./scripts/vulcanium-ctl.sh` for all staging, full builds, and incremental rebuilds.
 
-Ensure `/tmp/makepkg-release.conf` forces `.pkg.tar.zst` output:
-
-```bash
-cp /etc/makepkg.conf /tmp/makepkg-release.conf
-cat >> /tmp/makepkg-release.conf <<'EOF'
-PKGEXT='.pkg.tar.zst'
-COMPRESSZST=(zstd -c -T0 -15 -)
-EOF
-```
-
-## 2. Stage Mainline `build/` Directory
-
-Use the single permanent `build/` directory (never create per-version `build-x` folders). Link `patches` and `config` in `build/` (because `arch/PKGBUILD` references `$startdir/../patches` and `$startdir/../config`):
+## 1. Stage & Prepare
 
 ```bash
-mkdir -p build/vulcanium build/ungoogled-vulcanium build/helcanium
-ln -sfn /home/eren/Projects/vulcanium/patches build/patches
-ln -sfn /home/eren/Projects/vulcanium/config build/config
-cp arch/PKGBUILD build/vulcanium/PKGBUILD
-cp aur/ungoogled-vulcanium/PKGBUILD build/ungoogled-vulcanium/PKGBUILD
-cp aur/helcanium/PKGBUILD build/helcanium/PKGBUILD
+./scripts/vulcanium-ctl.sh stage all        # creates build/{vulcanium,ungoogled-vulcanium,helcanium}, symlinks & /tmp/makepkg-release.conf
+./scripts/vulcanium-ctl.sh prepare all      # runs makepkg -Co --noconfirm sequentially
 ```
 
-## 3. Sequential Full Build (One Variant at a Time)
+## 2. Sequential Full Build (One Variant at a Time)
 
 Never run two Chromium `ninja` builds concurrently on 15 GiB RAM.
 
-1. Extract & patch (`prepare()`):
-   ```bash
-   SRCDEST=/home/eren/Projects/vulcanium/src makepkg -Co --noconfirm
-   ```
-2. Compile & package (`build()` + `package()`), skipping `prepare()`:
-   ```bash
-   VULCANIUM_PORTABLE=1 SRCDEST=/home/eren/Projects/vulcanium/src \
-     makepkg --config /tmp/makepkg-release.conf -e --noconfirm
-   ```
-   *(Each full build takes ~60–90+ minutes with `ninja -j6`; use background execution with `NotificationTimeoutSeconds: 600`.)*
+```bash
+./scripts/vulcanium-ctl.sh build vulcanium
+./scripts/vulcanium-ctl.sh build ungoogled-vulcanium
+./scripts/vulcanium-ctl.sh build helcanium
+# or all three sequentially:
+./scripts/vulcanium-ctl.sh build all
+```
 
-## 4. Fast Incremental Rebuild (After C++ Fixes)
+*(Each full build takes ~60–90+ minutes with `ninja -j6`; use background execution with `NotificationTimeoutSeconds: 600`.)*
 
-When fixing a C++ bug without wiping `out/Release`:
+## 3. Fast Incremental Rebuild (After C++ Fixes)
 
-1. Edit the `.cc`/`.h` files directly inside `build/<variant>/src/chromium-<VER>/`.
-2. Sync the exact change back to `patches/` so `git` and clean builds match.
-3. If files were copied with old mtimes, `touch` them so `ninja` detects the change.
-4. Rebuild incrementally (`-e` skips `prepare()`, `-f` overwrites existing `.pkg.tar.zst`):
+1. Edit the `.cc`/`.h` files directly inside `build/<variant>/src/chromium-<VER>/` and sync the exact change back to `patches/`.
+2. If files were copied with old mtimes, `touch` them so `ninja` detects the change.
+3. Rebuild incrementally (`-e -f`):
    ```bash
-   VULCANIUM_PORTABLE=1 SRCDEST=/home/eren/Projects/vulcanium/src \
-     makepkg --config /tmp/makepkg-release.conf -e -f --noconfirm
+   ./scripts/vulcanium-ctl.sh build vulcanium --incremental
    ```
 
 ## 5. Package Sanity Check

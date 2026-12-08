@@ -8,25 +8,14 @@ description: >-
 
 # GitHub Release & AUR Publish Runbook
 
-## 1. Compute Package Checksums
+## 1. Sync All 6 `aur/` Packages & `.SRCINFO`
 
-Compute `sha256sum` for all three built packages:
-- `vulcanium-<VER>-<REL>-x86_64.pkg.tar.zst`
-- `ungoogled-vulcanium-<VER>-<REL>-x86_64.pkg.tar.zst`
-- `helcanium-<VER>-<REL>-x86_64.pkg.tar.zst`
-
-## 2. Update All 6 `aur/` Packages & `.SRCINFO`
-
-1. Update `aur/vulcanium/PKGBUILD`, `aur/ungoogled-vulcanium/PKGBUILD`, and `aur/helcanium/PKGBUILD` to the target `pkgver` / `pkgrel`.
-2. **Important**: Ensure `aur/ungoogled-vulcanium/PKGBUILD` and `aur/helcanium/PKGBUILD` point to `"git+https://github.com/lumexren/vulcanium.git"` (default `master`, not `#branch=next`) before merging.
-3. Update `aur/{vulcanium,ungoogled-vulcanium,helcanium}-bin/PKGBUILD` with `pkgver`, `pkgrel`, and the newly computed `sha256sums`.
-4. Regenerate `.SRCINFO` in all 6 directories:
+1. Ensure `aur/ungoogled-vulcanium/PKGBUILD` and `aur/helcanium/PKGBUILD` point to `"git+https://github.com/lumexren/vulcanium.git"` (default `master`, not `#branch=next`) and `aur/vulcanium/PKGBUILD` matches `arch/PKGBUILD`.
+2. Run `aur-sync` to compute `sha256sum`s from `build/{vulcanium,ungoogled-vulcanium,helcanium}/*-x86_64.pkg.tar.zst`, update all three `aur/*-bin/PKGBUILD` files, and regenerate `.SRCINFO` across all 6 `aur/*/` directories:
    ```bash
-   for d in vulcanium vulcanium-bin ungoogled-vulcanium ungoogled-vulcanium-bin helcanium helcanium-bin; do
-     (cd "aur/$d" && makepkg --printsrcinfo > .SRCINFO)
-   done
+   ./scripts/vulcanium-ctl.sh aur-sync
    ```
-5. Stage only `aur/*/PKGBUILD` and `aur/*/.SRCINFO` on `next`, commit, and push `origin next`.
+3. Stage only `aur/*/PKGBUILD` and `aur/*/.SRCINFO` on `next`, commit, and push `origin next`.
 
 ## 3. Merge PR into `master`
 
@@ -47,18 +36,11 @@ gh release create "v<VER>-<REL>" --target master --title "<VER>-<REL>" --notes-f
   <path/to/helcanium.pkg.tar.zst>
 ```
 
-## 5. Push All 6 AUR Repositories & Verify
+## 4. Push All 6 AUR Repositories & Verify
 
 ```bash
-rm -rf /tmp/aur-push && mkdir -p /tmp/aur-push
-for pkg in vulcanium vulcanium-bin ungoogled-vulcanium ungoogled-vulcanium-bin helcanium helcanium-bin; do
-  git clone "ssh://aur@aur.archlinux.org/${pkg}.git" "/tmp/aur-push/${pkg}"
-  cp "aur/${pkg}/PKGBUILD" "aur/${pkg}/.SRCINFO" "/tmp/aur-push/${pkg}/"
-  (cd "/tmp/aur-push/${pkg}" && git add PKGBUILD .SRCINFO && git commit -m "Update to <VER>-<REL>" && git push)
-done
-rm -rf /tmp/aur-push
+./scripts/vulcanium-ctl.sh aur-push
 ```
 
-Verify final state:
+Verify final GitHub release state:
 - `gh release view "v<VER>-<REL>" --json tagName,isPrerelease,assets`
-- `curl -s "https://aur.archlinux.org/rpc/v5/info?arg[]=vulcanium&arg[]=vulcanium-bin&arg[]=ungoogled-vulcanium&arg[]=ungoogled-vulcanium-bin&arg[]=helcanium&arg[]=helcanium-bin"`

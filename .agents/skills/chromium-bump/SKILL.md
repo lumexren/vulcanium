@@ -12,14 +12,16 @@ Use this skill when updating the project to a new Chromium release (typically on
 
 ## 1. Gather Upstream Revisions
 
-1. **Chromium official lite tarball**:
-   `https://commondatastorage.googleapis.com/chromium-browser-official/chromium-<VER>-lite.tar.xz`
-2. **`crubit` revision**: Check `CRUBIT_REVISION` in Chromium's `tools/rust/update_rust.py` (or Arch's `chromium` PKGBUILD `_crubit_rev`).
-3. **`ungoogled-chromium`**: Check `ungoogled-software/ungoogled-chromium` tags (`<VER>-1`) or open update PRs (`gh api` / GitHub PR API for head repo & commit SHA).
-4. **Helium**:
-   - Core repo: `https://raw.githubusercontent.com/imputnet/helium/main/chromium_version.txt` and `imputnet/helium` `main` commit SHA.
-   - Linux repo: `imputnet/helium-linux` latest tag/commit. Note: starting with `0.23.0.1`, Linux patches live inside `helium/patches` (`helium-linux/patches` no longer exists).
-   - Tarballs: `https://tarballs.imput.net/chromium-<VER>/chromium-<VER>-{base,linux-x64}.tar.zst`.
+Run the helper script to inspect `ungoogled-chromium`, `helium`, and `helium-linux` heads/PRs:
+
+```bash
+./scripts/vulcanium-ctl.sh check-upstream
+```
+
+Also verify:
+- **Chromium official lite tarball**: `https://commondatastorage.googleapis.com/chromium-browser-official/chromium-<VER>-lite.tar.xz`
+- **`crubit` revision**: `CRUBIT_REVISION` in Chromium's `tools/rust/update_rust.py` (or Arch's `chromium` PKGBUILD `_crubit_rev`).
+- **Helium tarballs**: `https://tarballs.imput.net/chromium-<VER>/chromium-<VER>-{base,linux-x64}.tar.zst` (note: since `0.23.0.1`, Linux patches live in `helium/patches`, not `helium-linux/patches`).
 
 ## 2. Download Sources & Compute SHA256
 
@@ -34,13 +36,11 @@ Download into `/home/eren/Projects/vulcanium/src/` (shared `SRCDEST`) and comput
    - Point `vulcanium.git` to `#branch=next` temporarily while testing on `next` (switch back to default `master` before merging PR!).
    - Keep Arch unbundle fixes in sync with `arch/PKGBUILD` (e.g., `zstd.gn` `group("headers")`, `use_alloc_token=false` for system Clang).
 
-## 4. Verify Patch Application (`makepkg -Co`)
-
-Stage the clean build directory under `build/vulcanium` with symlinks to `patches` and `config`, copy `arch/PKGBUILD`, and run:
+## 4. Verify Patch Application (`prepare`)
 
 ```bash
-SRCDEST=/home/eren/Projects/vulcanium/src makepkg -Co --noconfirm
+./scripts/vulcanium-ctl.sh prepare vulcanium
 ```
 
-- If a `patches/` hunk fails, inspect the `.rej` file against the extracted `chromium-<VER>/` source, update the patch in `patches/`, re-run `makepkg -Co --noconfirm` until `==> Sources are ready.`, and commit the rebased patch on `next`.
-- Repeat `makepkg -Co --noconfirm` verification for `ungoogled-vulcanium` and `helcanium` before compiling.
+- If a `patches/` hunk fails, inspect the `.rej` file against `build/vulcanium/src/chromium-<VER>/`, update the patch in `patches/`, re-run `./scripts/vulcanium-ctl.sh prepare vulcanium` until `==> Sources are ready.`, and commit the rebased patch on `next`.
+- Repeat `./scripts/vulcanium-ctl.sh prepare ungoogled-vulcanium` and `prepare helcanium` before compiling.
