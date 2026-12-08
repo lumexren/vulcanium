@@ -27,7 +27,10 @@ git fetch origin && git checkout master && git pull origin master
 
 ## 4. Create Categorized GitHub Release
 
-Create the release on `master` with all three `.pkg.tar.zst` assets and concise categorized notes (`Base & Packaging`, `chrome://gpu Dashboard`, `Skia Graphite & WebGPU`, `Vulkan Video Decode`, `Vulkan Video Encode`, `Wayland & Vulkan Core`, `Documentation & Tooling` — omit SHA256 sections unless requested):
+Create the release on `master` with all three `.pkg.tar.zst` assets and categorized notes following these formatting rules:
+- **Top line**: Use the plain Chromium version (`Chromium <VER> with ...`) — no `-<REL>` suffix and no `(vulcanium, ungoogled-vulcanium, and helcanium)` parenthetical.
+- **Categories**: `Base & Packaging`, `chrome://gpu Dashboard`, `Skia Graphite & WebGPU`, `Vulkan Video Decode`, `Vulkan Video Encode`, `Wayland & Vulkan`, `Documentation & Tooling`.
+- **Bullets**: Cover all changes with **one short, direct bullet per change** (e.g. `Updated to Chromium <VER>.`, `Dropped C++ branding patches.`) — no trailing explanatory clauses, no AUR package counts, and no SHA256 section unless explicitly requested.
 
 ```bash
 gh release create "v<VER>-<REL>" --target master --title "<VER>-<REL>" --notes-file - \
@@ -36,7 +39,7 @@ gh release create "v<VER>-<REL>" --target master --title "<VER>-<REL>" --notes-f
   <path/to/helcanium.pkg.tar.zst>
 ```
 
-## 4. Push All 6 AUR Repositories & Verify
+## 5. Push All 6 AUR Repositories & Verify
 
 ```bash
 ./scripts/vulcanium-ctl.sh aur-push
