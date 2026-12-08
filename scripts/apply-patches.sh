@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${CHROMIUM_VERSION:-158.0.8127.36}"
+VERSION="${CHROMIUM_VERSION:-159.0.8154.33}"
 TARGET_DIR="${1:-${ROOT_DIR}/src/chromium-${VERSION}}"
 SERIES_FILE="${ROOT_DIR}/patches/series"
 
@@ -32,8 +32,5 @@ while IFS= read -r line || [[ -n "${line}" ]]; do
   echo "==> Applying ${patch_rel}..."
   patch -d "${TARGET_DIR}" -Np1 --forward < "${patch_file}"
 done < "${SERIES_FILE}"
-
-echo "==> Applying Vulcanium internal logo assets..."
-"${ROOT_DIR}/scripts/apply-branding-icons.sh" vulcanium "${TARGET_DIR}" "${ROOT_DIR}"
 
 echo "==> All Vulcanium patches applied."

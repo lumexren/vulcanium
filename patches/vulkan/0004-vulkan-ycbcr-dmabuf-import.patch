@@ -1,6 +1,6 @@
 --- a/ui/ozone/platform/wayland/gpu/vulkan_implementation_wayland.cc
 +++ b/ui/ozone/platform/wayland/gpu/vulkan_implementation_wayland.cc
-@@ -120,15 +120,20 @@
+@@ -120,15 +120,23 @@
      gfx::Size size,
      VkFormat vk_format,
      const gfx::ColorSpace& color_space) {
@@ -12,7 +12,10 @@
 +      VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
 +  if (vk_format != VK_FORMAT_G8_B8R8_2PLANE_420_UNORM &&
 +      vk_format != VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM &&
-+      vk_format != VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16) {
++      vk_format != VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 &&
++      vk_format != VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_420_UNORM_3PACK16 &&
++      vk_format != VK_FORMAT_G16_B16R16_2PLANE_420_UNORM &&
++      vk_format != VK_FORMAT_G16_B16_R16_3PLANE_420_UNORM) {
 +    usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
 +  }
    auto tiling = gmb_handle.native_pixmap_handle().modifier ==
@@ -27,7 +30,22 @@
  
 --- a/gpu/vulkan/vulkan_image_linux.cc
 +++ b/gpu/vulkan/vulkan_image_linux.cc
-@@ -105,7 +105,7 @@
+@@ -4,10 +4,14 @@
+ 
+ #include "gpu/vulkan/vulkan_image.h"
+ 
++#include <algorithm>
++#include <map>
+ #include <tuple>
+ #include <vector>
+ 
+ #include "base/logging.h"
++#include "base/no_destructor.h"
++#include "base/synchronization/lock.h"
+ #include "gpu/vulkan/vulkan_device_queue.h"
+ #include "gpu/vulkan/vulkan_function_pointers.h"
+ #include "gpu/vulkan/vulkan_util.h"
+@@ -105,7 +109,7 @@
      scoped_fd.reset(memory_fd);
    }
  
@@ -36,16 +54,45 @@
  }
  
  bool VulkanImage::InitializeWithExternalMemoryAndModifiers(
-@@ -136,7 +136,7 @@
+@@ -135,29 +139,74 @@
    vkGetPhysicalDeviceFormatProperties2(physical_device, format, &format_props);
  
-   // Call GetImageFormatProperties with every modifier and filter the list
+-  // Call GetImageFormatProperties with every modifier and filter the list
 -  // down to those that we know work.
-+  // down to those that we know work and support DMA-BUF export.
++  // Intersect device-supported modifiers with the caller's list BEFORE
++  // querying vkGetPhysicalDeviceImageFormatProperties2 so we don't probe
++  // dozens of unused modifiers on every allocation.
    std::erase_if(props_vector, [&](const VkDrmFormatModifierPropertiesEXT& p) {
++    return !std::ranges::contains(modifiers, p.drmFormatModifier);
++  });
++  if (props_vector.empty()) {
++    return false;
++  }
++
++  // Filter down to modifiers that support DMA-BUF export, caching results
++  // per (physical_device, format, usage, flags, modifier).
++  using ExportCacheKey = std::tuple<VkPhysicalDevice,
++                                    VkFormat,
++                                    VkImageUsageFlags,
++                                    VkImageCreateFlags,
++                                    uint64_t>;
++  static base::NoDestructor<base::Lock> export_cache_lock;
++  static base::NoDestructor<std::map<ExportCacheKey, bool>> export_cache;
++
++  std::erase_if(props_vector, [&](const VkDrmFormatModifierPropertiesEXT& p) {
++    const ExportCacheKey key{physical_device, format, usage, flags,
++                             p.drmFormatModifier};
++    {
++      base::AutoLock lock(*export_cache_lock);
++      auto it = export_cache->find(key);
++      if (it != export_cache->end()) {
++        return !it->second;
++      }
++    }
++
      VkPhysicalDeviceImageDrmFormatModifierInfoEXT mod_info = {
          .sType =
-@@ -144,21 +144,32 @@
+             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT,
          .drmFormatModifier = p.drmFormatModifier,
          .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
      };
@@ -72,15 +119,22 @@
 +        .pNext = &ext_props,
      };
      auto result = vkGetPhysicalDeviceImageFormatProperties2(
-         physical_device, &format_info, &format_props);
+-        physical_device, &format_info, &format_props);
 -    return result != VK_SUCCESS;
-+    return result != VK_SUCCESS ||
-+           (ext_props.externalMemoryProperties.externalMemoryFeatures &
-+            VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) == 0;
++        physical_device, &format_info, &format_props);
++    const bool exportable =
++        result == VK_SUCCESS &&
++        (ext_props.externalMemoryProperties.externalMemoryFeatures &
++         VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) != 0;
++    {
++      base::AutoLock lock(*export_cache_lock);
++      export_cache->emplace(key, exportable);
++    }
++    return !exportable;
    });
    if (props_vector.empty())
      return false;
-@@ -207,20 +218,28 @@
+@@ -207,20 +246,29 @@
    DCHECK_LE(plane_count_, 3u);
  
    for (uint32_t i = 0; i < plane_count_; i++) {
@@ -106,7 +160,8 @@
      vkGetImageSubresourceLayout(device_queue->GetVulkanDevice(), image_,
 -                                &image_subresource, &layouts_[i]);
 +                                &memory_subresource, &layouts_[i]);
-+    if (layouts_[i].rowPitch == 0 && layouts_[i].size == 0) {
++    if (layouts_[i].rowPitch == 0 && layouts_[i].size == 0 &&
++        plane_count_ > 1) {
 +      const VkImageSubresource plane_subresource = {
 +          .aspectMask =
 +              static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_PLANE_0_BIT << i),

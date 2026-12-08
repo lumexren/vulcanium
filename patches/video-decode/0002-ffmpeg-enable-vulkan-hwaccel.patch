@@ -5,7 +5,7 @@
    link_target_type = "static_library"
  }
 +
-+if (is_linux) {
++if (is_linux && current_cpu == "x64" && ffmpeg_branding == "Chrome") {
 +  source_set("ffmpeg_vulkan_util") {
 +    sources = [ "libavutil/vulkan.c" ]
 +    include_dirs = [
@@ -53,12 +53,13 @@
  target(link_target_type, "ffmpeg_internal") {
    sources = ffmpeg_c_sources + ffmpeg_gas_sources + [
                "$platform_config_root/config.h",
-@@ -257,7 +303,7 @@
+@@ -257,7 +303,8 @@
      "FFMPEG_CONFIGURATION=NULL",
    ]
  
 -  if (is_component_ffmpeg) {
-+  if (is_component_ffmpeg || is_linux) {
++  if (is_component_ffmpeg ||
++      (is_linux && current_cpu == "x64" && ffmpeg_branding == "Chrome")) {
      configs += [ "//build/config/sanitizers:cfi_icall_disable" ]
    }
  
@@ -66,7 +67,7 @@
      ":ffmpeg_features",
      "//third_party/opus",
    ]
-+  if (is_linux) {
++  if (is_linux && current_cpu == "x64" && ffmpeg_branding == "Chrome") {
 +    deps += [ ":ffmpeg_vulkan_util", ":ffmpeg_hevc_vulkan", "//third_party/vulkan-headers/src:vulkan_headers" ]
 +  }
  

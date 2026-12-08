@@ -1,6 +1,12 @@
 --- a/ui/ozone/platform/wayland/host/wayland_connection.cc
 +++ b/ui/ozone/platform/wayland/host/wayland_connection.cc
-@@ -14,9 +14,13 @@
+@@ -9,14 +9,19 @@
+ #include <presentation-time-client-protocol.h>
+ #include <xdg-shell-client-protocol.h>
+ 
+ #include <cstdint>
++#include <cstdlib>
+ 
  #include "base/command_line.h"
  #include "base/compiler_specific.h"
  #include "base/feature_list.h"
@@ -14,27 +20,48 @@
  #include "base/strings/string_util.h"
  #include "base/system/sys_info.h"
  #include "base/trace_event/trace_event.h"
-@@ -98,6 +102,57 @@
+@@ -98,6 +102,84 @@
  constexpr uint32_t kMaxWpContentTypeVersion = 1;
  constexpr uint32_t kMaxFixesVersion = 2;
  
 +bool HasNvidiaDrmRenderNode() {
 +  static const bool has_nvidia = []() {
++    if (const char* offload = std::getenv("__NV_PRIME_RENDER_OFFLOAD");
++        offload && std::string_view(offload) == "1") {
++      return true;
++    }
 +    base::FileEnumerator enumerator(base::FilePath("/sys/class/drm"),
 +                                    /*recursive=*/false,
 +                                    base::FileEnumerator::NAMES_ONLY,
 +                                    "renderD*");
++    int total_nodes = 0;
++    bool any_nvidia = false;
++    bool non_nvidia_boot_vga = false;
 +    for (base::FilePath dir = enumerator.Next(); !dir.empty();
 +         dir = enumerator.Next()) {
 +      std::string vendor;
 +      if (base::ReadFileToString(dir.Append("device/vendor"), &vendor)) {
 +        base::TrimWhitespaceASCII(vendor, base::TRIM_ALL, &vendor);
-+        if (base::EqualsCaseInsensitiveASCII(vendor, "0x10de")) {
-+          return true;
++        ++total_nodes;
++        const bool is_nv = base::EqualsCaseInsensitiveASCII(vendor, "0x10de");
++        if (is_nv) {
++          any_nvidia = true;
++        } else {
++          std::string boot_vga;
++          if (base::ReadFileToString(dir.Append("device/boot_vga"),
++                                     &boot_vga)) {
++            base::TrimWhitespaceASCII(boot_vga, base::TRIM_ALL, &boot_vga);
++            if (boot_vga == "1") {
++              non_nvidia_boot_vga = true;
++            }
++          }
 +        }
 +      }
 +    }
-+    return false;
++    if (total_nodes > 1 && non_nvidia_boot_vga) {
++      return false;
++    }
++    return any_nvidia;
 +  }();
 +  return has_nvidia;
 +}
@@ -49,19 +76,25 @@
 +      return true;
 +    }
 +  }
++  if (cmd && cmd->HasSwitch("enable-skia-graphite")) {
++    return true;
++  }
 +  if (const auto* fl = base::FeatureList::GetInstance()) {
 +    return fl->IsFeatureOverriddenFromCommandLine(
 +               "Vulkan", base::FeatureList::OVERRIDE_ENABLE_FEATURE) ||
 +           fl->IsFeatureOverriddenFromCommandLine(
 +               "DefaultANGLEVulkan",
-+               base::FeatureList::OVERRIDE_ENABLE_FEATURE);
++               base::FeatureList::OVERRIDE_ENABLE_FEATURE) ||
++           fl->IsFeatureOverriddenFromCommandLine(
++               "SkiaGraphite", base::FeatureList::OVERRIDE_ENABLE_FEATURE);
 +  }
 +  if (cmd) {
 +    for (std::string_view tok : base::SplitStringPiece(
 +             cmd->GetSwitchValueASCII("enable-features"), ",",
 +             base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
 +      std::string_view feat_name = tok.substr(0, tok.find_first_of(":<"));
-+      if (feat_name == "Vulkan" || feat_name == "DefaultANGLEVulkan") {
++      if (feat_name == "Vulkan" || feat_name == "DefaultANGLEVulkan" ||
++          feat_name == "SkiaGraphite") {
 +        return true;
 +      }
 +    }
@@ -104,3 +137,26 @@
        linux_drm_syncobj_manager_ = wl::Bind<wp_linux_drm_syncobj_manager_v1>(
            registry, name, std::min(version, kMaxLinuxDrmSyncobjVersion));
        if (!linux_drm_syncobj_manager_) {
+--- a/ui/ozone/platform/wayland/host/wayland_syncobj_timeline.cc
++++ b/ui/ozone/platform/wayland/host/wayland_syncobj_timeline.cc
+@@ -107,6 +107,9 @@
+   // It is illegal to call this before the first sync point.
+   CHECK(sync_point_ > 0);
+   // Create a binary syncobj wrapping the fence from the sync_fd.
+   auto temp = DrmSyncobj::Create(drm_);
++  if (!temp) {
++    return false;
++  }
+   if (drm_->SyncobjImportSyncFile(temp->handle, sync_fd)) {
+     DVPLOG(3) << "Unable to import sync file to syncobj";
+     return false;
+@@ -166,6 +169,9 @@
+   int sync_fd;
+   // Create a binary syncobj to wrap the fence at the given sync point.
+   auto temp = DrmSyncobj::Create(drm_);
++  if (!temp) {
++    return base::ScopedFD();
++  }
+   // Destination sync point 0 is used for binary syncobj.
+   if (drm_->SyncobjTransfer(temp->handle, 0, syncobj_->handle, sync_point_,
+                             0)) {

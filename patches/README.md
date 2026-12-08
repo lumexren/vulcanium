@@ -1,20 +1,14 @@
 # Vulcanium Patch Architecture
 
-All `.patch` files are applied in the order listed in `patches/series` against Chromium `158.0.8127.36`.
-(`helcanium` substitutes `branding/0003-helcanium-branding.patch` in place of `branding/0001-vulcanium-branding.patch`.)
+All `.patch` files are applied in the order listed in `patches/series` against Chromium `159.0.8154.58`.
 
 ## Patch Categories
 
 ### 1. `branding/`
-- **Vulcanium / Helcanium Identity & Startup Prompt**:
-  - `0001-vulcanium-branding.patch` (`vulcanium`, `ungoogled-vulcanium`): Product name (`Vulcanium`), default `.desktop` ID (`vulcanium.desktop`), icon name (`vulcanium`), and PulseAudio display name. Keeps Chromium's default profile directory (`~/.config/chromium`).
+- **Startup Banner & Packaging Identity**:
   - `0002-hide-unsafe-webgpu-bad-flag-banner.patch`: Hides the `--enable-unsafe-webgpu` startup warning banner.
-  - `0003-helcanium-branding.patch` (`helcanium` only, applied instead of `0001`): Product name (`Helcanium`), `HELCANIUM_DESKTOP`/`HELIUM_DESKTOP`/`CHROME_DESKTOP` override chain (`helcanium.desktop`), icon name, PulseAudio display name, and AppStream RDN (`helcanium`). Keeps Helium's default profile directory (`~/.config/net.imput.helium`).
-  - Pre-rendered internal product logos/wordmarks/vector icons are applied alongside patches via `scripts/apply-branding-icons.sh` from `assets/branding/{vulcanium,helcanium}/`.
+  - Browser internal strings, profile paths (`~/.config/chromium` / `~/.config/net.imput.helium`), and PWA IDs remain stock Chromium/Helium; packaging identity is provided via `.desktop` files, `CHROME_DESKTOP`/`HELIUM_DESKTOP`, and `CHROME_VERSION_EXTRA`.
 - Target files:
-  - `chrome/app/chromium_strings.grd`, `chrome/app/theme/chromium/BRANDING`
-  - `chrome/common/channel_info_posix.cc`, `chrome/browser/shell_integration_linux.cc`
-  - `chrome/installer/linux/common/chromium-browser.info`, `media/audio/pulse/pulse_util.cc`
   - `chrome/browser/ui/startup/bad_flags_prompt.cc`
 
 ### 2. `vulkan/`

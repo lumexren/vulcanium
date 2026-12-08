@@ -40,7 +40,16 @@
  
 --- a/ui/ozone/platform/wayland/gpu/gbm_pixmap_wayland.cc
 +++ b/ui/ozone/platform/wayland/gpu/gbm_pixmap_wayland.cc
-@@ -27,6 +27,12 @@
+@@ -8,7 +8,8 @@
+ #include <gbm.h>
+ #include <xf86drmMode.h>
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <memory>
+ 
+ #include "base/containers/flat_set.h"
+@@ -27,6 +28,12 @@
  #include "ui/ozone/platform/wayland/gpu/wayland_buffer_manager_gpu.h"
  #include "ui/ozone/public/native_pixmap_usage_utils.h"
  #include "ui/ozone/public/ozone_platform.h"
@@ -53,7 +62,7 @@
  
  namespace ui {
  
-@@ -154,27 +160,195 @@
+@@ -154,27 +155,194 @@
    return true;
  }
  
@@ -180,9 +189,8 @@
 +    return false;
 +  }
 +
-+  static bool logged_vk_pixmap = false;
-+  if (!logged_vk_pixmap) {
-+    logged_vk_pixmap = true;
++  static std::atomic<bool> logged_vk_pixmap{false};
++  if (!logged_vk_pixmap.exchange(true, std::memory_order_relaxed)) {
 +    VLOG(1) << "GbmPixmapWayland::InitializeVulkanBuffer selected modifier=0x"
 +            << std::hex << handle->modifier << std::dec
 +            << " planes=" << handle->planes.size();
@@ -298,7 +306,7 @@
                                 std::move(scoped_fds[i]));
    }
    handle.modifier = GetFormatModifier();
-@@ -249,13 +435,13 @@
+@@ -243,17 +429,17 @@
  
  void GbmPixmapWayland::CreateDmabufBasedWlBuffer(
      const gfx::OverlayPlaneData& overlay_plane_data) {
@@ -309,12 +317,16 @@
    std::vector<uint32_t> offsets;
    std::vector<uint64_t> modifiers;
  
+   // Each plane may be backed by a separate dmabuf object (e.g. buffers
+   // allocated with disjoint planes), so pass the fd of every plane.
+   std::vector<base::ScopedFD> fds;
+ 
 -  size_t plane_count = gbm_bo_->GetNumPlanes();
 +  size_t plane_count = GetNumberOfPlanes();
    for (size_t i = 0; i < plane_count; ++i) {
      strides.push_back(GetDmaBufPitch(i));
      offsets.push_back(GetDmaBufOffset(i));
-@@ -270,7 +456,9 @@
+@@ -269,7 +455,9 @@
    // The wl_buffer must be destroyed once this pixmap is destroyed.
    created_wl_buffer_ = true;
  

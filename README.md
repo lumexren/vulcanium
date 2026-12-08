@@ -1,17 +1,11 @@
-<div align="center">
-
-<img src="assets/icons/vulcanium.svg" alt="Vulcanium" width="96" />
-
 # Vulcanium
 
-Chromium with native Wayland Vulkan rendering and Vulkan Video Decoding / Encoding
+Chromium with native Wayland Vulkan rendering, Skia Graphite, native WebGPU, and Vulkan Video decoding & encoding.
 
-[Latest Release](https://github.com/lumexren/vulcanium/releases/latest) · [Patches](patches/README.md) · [Hardware Report](https://github.com/lumexren/vulcanium/issues/new?template=hardware_report.yml) · [License (BSD-3-Clause)](LICENSE)
-
-</div>
+[Latest Release](https://github.com/lumexren/vulcanium/releases/latest) · [Wiki](https://github.com/lumexren/vulcanium/wiki) · [Patches](patches/README.md) · [Hardware Report](https://github.com/lumexren/vulcanium/issues/new?template=hardware_report.yml) · [License (BSD-3-Clause)](LICENSE)
 
 > [!IMPORTANT]
-> I maintain this project solo and build all three browsers locally on my own machine. Because of that, Chromium version updates are planned for the end of each month. Bug fixes are exempt from this schedule and will be built and released on top of the current version as soon as they are resolved.
+> I maintain this project solo and build all three browsers locally on my own machine. Because of that, major Chromium version updates follow a monthly cadence and are released as soon as the first matching Ungoogled-Chromium and Helium versions are published. Bug fixes are exempt from this schedule and will be built and released on top of the current version as soon as they are resolved.
 
 ## Features
 
@@ -25,25 +19,36 @@ Chromium with native Wayland Vulkan rendering and Vulkan Video Decoding / Encodi
 - Tested primarily on NVIDIA proprietary drivers; AMD (`RADV`) and Intel (`ANV`) users are welcome to share results via the [Hardware Compatibility report](https://github.com/lumexren/vulcanium/issues/new?template=hardware_report.yml).
 - Custom user flags can be added to `~/.config/vulcanium-flags.conf` (or `~/.config/helcanium-flags.conf` for Helcanium); conflicting VA-API flags are stripped automatically by the launcher.
 
+## Documentation
+
+Full guides and reference pages are available on the [GitHub Wiki](https://github.com/lumexren/vulcanium/wiki):
+
+- [`chrome://gpu` Guide](https://github.com/lumexren/vulcanium/wiki/Chrome-GPU-Guide) — Explanation of every Vulkan Video codec badge, queue, and zero-copy status row.
+- [Configuration & Flags](https://github.com/lumexren/vulcanium/wiki/Configuration-and-Flags) — Default flags, user overrides, `SkiaGraphite`, Wayland explicit sync, and environment variables.
+- [Architecture & Patches](https://github.com/lumexren/vulcanium/wiki/Architecture-and-Patches) — Overview of the decode, encode, and Wayland DMA-BUF pipelines.
+- [Troubleshooting & Hardware](https://github.com/lumexren/vulcanium/wiki/Troubleshooting-and-Hardware) — Verifying `VulkanVideoDecoder`, vendor notes (NVIDIA, RADV, ANV), and common issues.
+- [Building from Source](https://github.com/lumexren/vulcanium/wiki/Building-from-Source) — Arch `makepkg`, portable builds, and standalone `gn` + `ninja`.
+
 ## Install (Arch Linux / AUR)
 
 Prebuilt portable `x86_64` binaries (`-bin`) and source packages are available on the AUR:
 
-| Variant | Base | AUR Packages | Profile & User Flags |
-| :--- | :--- | :--- | :--- |
-| **Vulcanium** | Chromium | [`vulcanium`](https://aur.archlinux.org/packages/vulcanium) / [`vulcanium-bin`](https://aur.archlinux.org/packages/vulcanium-bin) | `~/.config/chromium` · `~/.config/vulcanium-flags.conf` |
-| **Ungoogled Vulcanium** | ungoogled-chromium | [`ungoogled-vulcanium`](https://aur.archlinux.org/packages/ungoogled-vulcanium) / [`ungoogled-vulcanium-bin`](https://aur.archlinux.org/packages/ungoogled-vulcanium-bin) | `~/.config/chromium` · `~/.config/vulcanium-flags.conf` |
-| **Helcanium** | Helium | [`helcanium`](https://aur.archlinux.org/packages/helcanium) / [`helcanium-bin`](https://aur.archlinux.org/packages/helcanium-bin) | `~/.config/net.imput.helium` · `~/.config/helcanium-flags.conf` |
+| Variant | Base | AUR Packages |
+| :--- | :--- | :--- |
+| **Vulcanium** | Chromium | [vulcanium](https://aur.archlinux.org/packages/vulcanium), [vulcanium-bin](https://aur.archlinux.org/packages/vulcanium-bin) |
+| **Ungoogled Vulcanium** | ungoogled-chromium | [ungoogled-vulcanium](https://aur.archlinux.org/packages/ungoogled-vulcanium), [ungoogled-vulcanium-bin](https://aur.archlinux.org/packages/ungoogled-vulcanium-bin) |
+| **Helcanium** | Helium | [helcanium](https://aur.archlinux.org/packages/helcanium), [helcanium-bin](https://aur.archlinux.org/packages/helcanium-bin) |
 
 ```bash
 paru -S vulcanium-bin   # or ungoogled-vulcanium-bin / helcanium-bin
 ```
 
-`vulcanium` and `ungoogled-vulcanium` share `~/.config/chromium` and conflict with `chromium`, `ungoogled-chromium`, and each other. `helcanium` shares `~/.config/net.imput.helium`, conflicts with `helium-browser` (`helium-browser-bin`, `helium-browser-beta-bin`), and can be installed alongside `vulcanium` / `ungoogled-vulcanium`.
+- `vulcanium` and `ungoogled-vulcanium` share `~/.config/chromium` and `~/.config/vulcanium-flags.conf`, and conflict with `chromium`, `ungoogled-chromium`, and each other.
+- `helcanium` uses `~/.config/net.imput.helium` and `~/.config/helcanium-flags.conf`, conflicts with `helium-browser` (`helium-browser-bin`, `helium-browser-beta-bin`), and can be installed alongside `vulcanium` or `ungoogled-vulcanium`.
 
 ## Build
 
-See [patches/README.md](patches/README.md) for the patch architecture and target files.
+See [Building from Source](https://github.com/lumexren/vulcanium/wiki/Building-from-Source) on the Wiki and [patches/README.md](patches/README.md) for the patch architecture and target files.
 
 ### Arch Linux (`makepkg`)
 
@@ -69,6 +74,9 @@ VULCANIUM_PORTABLE=1 makepkg -si
 ## Screenshots
 
 ### Graphics Feature Status (`chrome://gpu`)
+
+See the [`chrome://gpu` Guide](https://github.com/lumexren/vulcanium/wiki/Chrome-GPU-Guide) for a breakdown of each Vulkan Video codec, queue, and zero-copy status entry.
+
 ![Graphics Feature Status](docs/screenshots/chrome-gpu.png)
 
 ### Driver Information (`GaneshVulkan` + `ANGLE_VULKAN`)
