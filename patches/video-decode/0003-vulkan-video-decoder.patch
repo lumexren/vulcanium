@@ -1553,7 +1553,7 @@
 +#endif  // MEDIA_GPU_VULKAN_VULKAN_VIDEO_DECODER_H_
 --- /dev/null
 +++ b/media/gpu/vulkan/vulkan_video_decoder.cc
-@@ -0,0 +1,2696 @@
+@@ -0,0 +1,2720 @@
 +// Copyright 2026 The Vulcanium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -1868,6 +1868,8 @@
 +
 +  struct AnglePendingFence {
 +    VkFence fence = VK_NULL_HANDLE;
++    base::ScopedFD sync_fd;
++    bool already_signaled = false;
 +    base::OnceClosure done_cb;
 +  };
 +
@@ -1993,22 +1995,33 @@
 +          pfn_angle_queue_submit_, pfn_angle_destroy_fence_, recycled,
 +          pfn_angle_get_fence_fd_ != nullptr);
 +      if (fence != VK_NULL_HANDLE) {
-+        pending_angle_fences_.push_back(
-+            AnglePendingFence{fence, std::move(done_cb)});
++        base::ScopedFD sync_fd;
++        bool already_signaled = false;
 +        if (pfn_angle_get_fence_fd_ && gpu_task_runner_) {
 +          const int fd = ExportAngleVkFenceSyncFd(
 +              angle_vk_device_, pfn_angle_get_fence_fd_, fence);
 +          if (fd >= 0) {
-+            VulkanVideoDevice::GetInstance()->WatchSyncFdReadable(
-+                base::ScopedFD(fd), gpu_task_runner_,
-+                base::BindOnce(&GpuSlotSync::PollPendingFencesOnGpuThread,
-+                               scoped_refptr<GpuSlotSync>(this)));
-+            return;
++            sync_fd.reset(fd);
++          } else if (fd == -1) {
++            already_signaled = true;
 +          }
-+          if (fd == -1) {
-+            PollPendingFencesOnGpuThread();
-+            return;
-+          }
++        }
++        base::ScopedFD watch_fd;
++        if (sync_fd.is_valid()) {
++          watch_fd.reset(HANDLE_EINTR(dup(sync_fd.get())));
++        }
++        pending_angle_fences_.push_back(AnglePendingFence{
++            fence, std::move(sync_fd), already_signaled, std::move(done_cb)});
++        if (already_signaled) {
++          PollPendingFencesOnGpuThread();
++          return;
++        }
++        if (watch_fd.is_valid()) {
++          VulkanVideoDevice::GetInstance()->WatchSyncFdReadable(
++              std::move(watch_fd), gpu_task_runner_,
++              base::BindOnce(&GpuSlotSync::PollPendingFencesOnGpuThread,
++                             scoped_refptr<GpuSlotSync>(this)));
++          return;
 +        }
 +        ScheduleFencePollOnGpuThread(/*reset_backoff=*/true);
 +        return;
@@ -2164,9 +2177,18 @@
 +      free_angle_fences_.clear();
 +    } else {
 +      while (!pending_angle_fences_.empty()) {
-+        VkFence fence = pending_angle_fences_.front().fence;
-+        VkResult st = GetAngleVkFenceStatus(angle_vk_device_,
-+                                            pfn_angle_get_fence_status_, fence);
++        auto& front = pending_angle_fences_.front();
++        VkFence fence = front.fence;
++        VkResult st = VK_SUCCESS;
++        if (front.already_signaled) {
++          st = VK_SUCCESS;
++        } else if (front.sync_fd.is_valid()) {
++          pollfd pfd{front.sync_fd.get(), POLLIN, 0};
++          st = (HANDLE_EINTR(poll(&pfd, 1, 0)) > 0) ? VK_SUCCESS : VK_NOT_READY;
++        } else {
++          st = GetAngleVkFenceStatus(angle_vk_device_,
++                                     pfn_angle_get_fence_status_, fence);
++        }
 +        if (st == VK_NOT_READY) {
 +          break;
 +        }
@@ -3711,13 +3733,15 @@
 +    if (front_cmd.watch_armed) {
 +      return;
 +    }
-+    front_cmd.watch_armed = true;
-+    VulkanVideoDevice::GetInstance()->WatchSyncFdReadable(
-+        std::move(front_cmd.sync_fd),
-+        base::SequencedTaskRunner::GetCurrentDefault(),
-+        base::BindOnce(&VulkanVideoDecoder::OnSyncFdSignaled,
-+                       weak_factory_.GetWeakPtr()));
-+    return;
++    base::ScopedFD dup_fd(HANDLE_EINTR(dup(front_cmd.sync_fd.get())));
++    if (dup_fd.is_valid()) {
++      front_cmd.watch_armed = true;
++      VulkanVideoDevice::GetInstance()->WatchSyncFdReadable(
++          std::move(dup_fd), base::SequencedTaskRunner::GetCurrentDefault(),
++          base::BindOnce(&VulkanVideoDecoder::OnSyncFdSignaled,
++                         weak_factory_.GetWeakPtr()));
++      return;
++    }
 +  }
 +  if (!pending_emit_timer_.IsRunning()) {
 +    ++consecutive_busy_polls_;

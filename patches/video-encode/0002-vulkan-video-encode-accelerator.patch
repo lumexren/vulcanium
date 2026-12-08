@@ -260,7 +260,7 @@
 +#endif  // MEDIA_GPU_VULKAN_VULKAN_VIDEO_ENCODE_ACCELERATOR_H_
 --- /dev/null
 +++ b/media/gpu/vulkan/vulkan_video_encode_accelerator.cc
-@@ -0,0 +1,2829 @@
+@@ -0,0 +1,2832 @@
 +// Copyright 2026 The Vulcanium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -2529,10 +2529,13 @@
 +    ReapEncodeCopySlot(vk_dev, copy_info->procs, copy_state_.get(), slot,
 +                       /*wait=*/false);
 +  } else if (slot.sync_fd.is_valid()) {
-+    VulkanVideoDevice::GetInstance()->WatchSyncFdReadable(
-+        std::move(slot.sync_fd), base::SequencedTaskRunner::GetCurrentDefault(),
-+        base::BindOnce(&VulkanVideoEncodeAccelerator::OnCopySyncFdSignaled,
-+                       weak_factory_.GetWeakPtr()));
++    base::ScopedFD dup_fd(HANDLE_EINTR(dup(slot.sync_fd.get())));
++    if (dup_fd.is_valid()) {
++      VulkanVideoDevice::GetInstance()->WatchSyncFdReadable(
++          std::move(dup_fd), base::SequencedTaskRunner::GetCurrentDefault(),
++          base::BindOnce(&VulkanVideoEncodeAccelerator::OnCopySyncFdSignaled,
++                         weak_factory_.GetWeakPtr()));
++    }
 +  }
 +  return true;
 +}
