@@ -91,15 +91,13 @@ pkgbase = helcanium
 	conflicts = helium-browser-beta-bin
 	conflicts = helcanium-bin
 	options = !lto
-	source = https://tarballs.imput.net/chromium-159.0.8154.58/chromium-159.0.8154.58-base.tar.zst
-	source = https://tarballs.imput.net/chromium-159.0.8154.58/chromium-159.0.8154.58-linux-x64.tar.zst
+	source = https://commondatastorage.googleapis.com/chromium-browser-official/chromium-159.0.8154.58-lite.tar.xz
 	source = git+https://chromium.googlesource.com/external/github.com/google/crubit.git#commit=6cdbd6b427cbaf539e32c84d8df42a4830981304
 	source = git+https://github.com/imputnet/helium-linux.git#commit=12e3641b8c26b51e582add9662eb242234bf4dd3
 	source = git+https://github.com/imputnet/helium.git#commit=1d1ed343e9a278d56ed97aba1d46b1ab3d6220a9
 	source = https://github.com/foutrelis/chromium-launcher/archive/v8/chromium-launcher-8.tar.gz
 	source = git+https://github.com/lumexren/vulcanium.git
-	sha256sums = 1b881c99b388a7c2022bdc526be227fffeff4e98e2841c2a61ca346a4ff47d35
-	sha256sums = 00ec32c8dd38e7b7f138f7dbe085ef246953ca1173a1670f0137cca4b59c473f
+	sha256sums = 14785ef091598166f20dcd3b787f0e945929db56150010febecc5c7fdf5349c6
 	sha256sums = SKIP
 	sha256sums = SKIP
 	sha256sums = SKIP

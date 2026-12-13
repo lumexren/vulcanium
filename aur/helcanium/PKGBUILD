@@ -85,20 +85,22 @@ optdepends=('pipewire: WebRTC desktop sharing under Wayland'
 provides=('helium-browser')
 conflicts=('helium-browser' 'helium-browser-bin' 'helium-browser-beta-bin' 'helcanium-bin')
 options=('!lto') # Chromium adds its own flags for ThinLTO
-source=("https://tarballs.imput.net/chromium-$pkgver/chromium-$pkgver-base.tar.zst"
-        "https://tarballs.imput.net/chromium-$pkgver/chromium-$pkgver-linux-x64.tar.zst"
+source=(https://commondatastorage.googleapis.com/chromium-browser-official/chromium-$pkgver-lite.tar.xz
         "git+https://chromium.googlesource.com/external/github.com/google/crubit.git#commit=$_crubit_rev"
         "git+https://github.com/imputnet/helium-linux.git#commit=12e3641b8c26b51e582add9662eb242234bf4dd3"
         "git+https://github.com/imputnet/helium.git#commit=1d1ed343e9a278d56ed97aba1d46b1ab3d6220a9"
         https://github.com/foutrelis/chromium-launcher/archive/v$_launcher_ver/chromium-launcher-$_launcher_ver.tar.gz
         "git+https://github.com/lumexren/vulcanium.git")
-sha256sums=('1b881c99b388a7c2022bdc526be227fffeff4e98e2841c2a61ca346a4ff47d35'
-            '00ec32c8dd38e7b7f138f7dbe085ef246953ca1173a1670f0137cca4b59c473f'
+sha256sums=('14785ef091598166f20dcd3b787f0e945929db56150010febecc5c7fdf5349c6'
             'SKIP'
             'SKIP'
             'SKIP'
             '213e50f48b67feb4441078d50b0fd431df34323be15be97c55302d3fdac4483a'
             'SKIP')
+
+if [[ -n "${VULCANIUM_SHARED_SRC:-}" ]]; then
+  noextract+=("chromium-$pkgver-lite.tar.xz" "chromium-launcher-$_launcher_ver.tar.gz")
+fi
 
 if (( _manual_clone )); then
   source[0]=fetch-chromium-release
@@ -148,6 +150,31 @@ prepare() {
 
   if (( _manual_clone )); then
     ./fetch-chromium-release $pkgver
+  fi
+  if [[ -n "${VULCANIUM_SHARED_SRC:-}" ]]; then
+    if [[ ! -d "$srcdir/chromium-$pkgver" ]]; then
+      if [[ -d "$VULCANIUM_SHARED_SRC/chromium-$pkgver" ]]; then
+        msg2 "Cloning shared Chromium $pkgver source (CoW reflink)"
+        cp -a --reflink=auto "$VULCANIUM_SHARED_SRC/chromium-$pkgver" "$srcdir/chromium-$pkgver"
+      else
+        msg2 "Extracting Chromium $pkgver source"
+        bsdtar -xf "$srcdir/chromium-$pkgver-lite.tar.xz" -C "$srcdir"
+      fi
+    fi
+    if [[ -d "$VULCANIUM_SHARED_SRC/chromium-launcher-$_launcher_ver" ]]; then
+      rm -rf "$srcdir/chromium-launcher-$_launcher_ver"
+      ln -sfn "$VULCANIUM_SHARED_SRC/chromium-launcher-$_launcher_ver" "$srcdir/chromium-launcher-$_launcher_ver"
+    elif [[ ! -d "$srcdir/chromium-launcher-$_launcher_ver" ]]; then
+      bsdtar -xf "$srcdir/chromium-launcher-$_launcher_ver.tar.gz" -C "$srcdir"
+    fi
+    if [[ -d "$VULCANIUM_SHARED_SRC/crubit" ]]; then
+      rm -rf "$srcdir/crubit"
+      ln -sfn "$VULCANIUM_SHARED_SRC/crubit" "$srcdir/crubit"
+    fi
+    if [[ -n "${VULCANIUM_LOCAL_REPO:-}" && -d "$VULCANIUM_LOCAL_REPO" ]]; then
+      rm -rf "$srcdir/vulcanium"
+      ln -sfn "$VULCANIUM_LOCAL_REPO" "$srcdir/vulcanium"
+    fi
   fi
   cd chromium-$pkgver
 
@@ -237,9 +264,11 @@ EOF
   _helium_core="$srcdir/helium"
   _utils="${_helium_core}/utils"
   msg2 'Downloading Helium extra dependencies (deps.ini)'
-  mkdir -p "$srcdir/helium-dl-cache"
-  python "$_utils/downloads.py" retrieve -i "$_helium_core/deps.ini" -c "$srcdir/helium-dl-cache"
-  python "$_utils/downloads.py" unpack -i "$_helium_core/deps.ini" -c "$srcdir/helium-dl-cache" ./
+  local _helium_dl_cache="${VULCANIUM_SHARED_SRC:+$VULCANIUM_SHARED_SRC/helium-dl-cache}"
+  _helium_dl_cache="${_helium_dl_cache:-$srcdir/helium-dl-cache}"
+  mkdir -p "$_helium_dl_cache"
+  python "$_utils/downloads.py" retrieve -i "$_helium_core/deps.ini" -c "$_helium_dl_cache"
+  python "$_utils/downloads.py" unpack -i "$_helium_core/deps.ini" -c "$_helium_dl_cache" ./
   msg2 'Pruning binaries (Helium)'
   python "$_utils/prune_binaries.py" --keep-build-dependencies ./ "$_helium_core/pruning.list" || echo "some errors"
   msg2 'Applying Helium patches'
@@ -310,7 +339,7 @@ EOF
       --header gpu/webgpu/dawn_commit_hash.h
   fi
 
-  cd ../crubit
+  cd "$srcdir/crubit"
   cargo fetch --locked --target host-tuple
 }
 
@@ -432,13 +461,13 @@ build() {
   fi
 
   (
-    cd ../crubit
+    cd "$srcdir/crubit"
     _rustc_libs="$_rust_sysroot/lib/rustlib/$(rustc --print host-tuple)/lib"
     export CARGO_TARGET_DIR=target
     export RUSTC_BOOTSTRAP=1
     export RUSTFLAGS+=" -Clink-args=-Wl,-z,origin -Clink-args=-Wl,-rpath,$_rustc_libs"
     cargo build --frozen --release -p cc_bindings_from_rs --bin cc_bindings_from_rs
-    install -Dm755 -t ../chromium-$pkgver/third_party/rust-toolchain/crubit/bin/ target/release/cc_bindings_from_rs
+    install -Dm755 -t "$srcdir/chromium-$pkgver/third_party/rust-toolchain/crubit/bin/" target/release/cc_bindings_from_rs
   )
 
   msg2 'Configuring Chromium'
