@@ -135,7 +135,7 @@ cmd_sync_shared() {
       rm -rf "${SHARED_DIR}/crubit"
       git clone --no-checkout "${SRC_DIR}/crubit" "${SHARED_DIR}/crubit"
     else
-      git -C "${SHARED_DIR}/crubit" fetch --tags "${SRC_DIR}/crubit" '+refs/heads/*:refs/remotes/origin/*'
+      git -C "${SHARED_DIR}/crubit" fetch --tags --force "${SRC_DIR}/crubit" '+refs/heads/*:refs/remotes/origin/*'
     fi
     git -C "${SHARED_DIR}/crubit" checkout -f "$crubit_rev"
     (cd "${SHARED_DIR}/crubit" && cargo fetch --locked --target host-tuple)
