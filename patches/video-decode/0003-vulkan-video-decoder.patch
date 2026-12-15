@@ -25,7 +25,7 @@
  
 --- /dev/null
 +++ b/media/gpu/vulkan/vulkan_video_device.h
-@@ -0,0 +1,244 @@
+@@ -0,0 +1,246 @@
 +// Copyright 2026 The Vulcanium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -117,6 +117,8 @@
 +  PFN_vkDestroyPipelineLayout vkDestroyPipelineLayout = nullptr;
 +  PFN_vkCreateComputePipelines vkCreateComputePipelines = nullptr;
 +  PFN_vkDestroyPipeline vkDestroyPipeline = nullptr;
++  PFN_vkCreatePipelineCache vkCreatePipelineCache = nullptr;
++  PFN_vkDestroyPipelineCache vkDestroyPipelineCache = nullptr;
 +  PFN_vkCreateDescriptorPool vkCreateDescriptorPool = nullptr;
 +  PFN_vkDestroyDescriptorPool vkDestroyDescriptorPool = nullptr;
 +  PFN_vkAllocateDescriptorSets vkAllocateDescriptorSets = nullptr;
@@ -272,7 +274,7 @@
 +#endif  // MEDIA_GPU_VULKAN_VULKAN_VIDEO_DEVICE_H_
 --- /dev/null
 +++ b/media/gpu/vulkan/vulkan_video_device.cc
-@@ -0,0 +1,1142 @@
+@@ -0,0 +1,1144 @@
 +// Copyright 2026 The Vulcanium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -452,6 +454,8 @@
 +  LOAD_DEV_PROC(vkDestroyPipelineLayout);
 +  LOAD_DEV_PROC(vkCreateComputePipelines);
 +  LOAD_DEV_PROC(vkDestroyPipeline);
++  LOAD_DEV_PROC(vkCreatePipelineCache);
++  LOAD_DEV_PROC(vkDestroyPipelineCache);
 +  LOAD_DEV_PROC(vkCreateDescriptorPool);
 +  LOAD_DEV_PROC(vkDestroyDescriptorPool);
 +  LOAD_DEV_PROC(vkAllocateDescriptorSets);
@@ -1553,7 +1557,7 @@
 +#endif  // MEDIA_GPU_VULKAN_VULKAN_VIDEO_DECODER_H_
 --- /dev/null
 +++ b/media/gpu/vulkan/vulkan_video_decoder.cc
-@@ -0,0 +1,2780 @@
+@@ -0,0 +1,2807 @@
 +// Copyright 2026 The Vulcanium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -1632,6 +1636,35 @@
 +namespace media {
 +
 +namespace {
++
++struct ScopedVkQueueLock {
++  AVVulkanDeviceContext* vk_dev;
++  AVHWDeviceContext* dev_ctx;
++  uint32_t qf;
++  NO_SANITIZE("cfi") ScopedVkQueueLock(AVVulkanDeviceContext* vk,
++                                       AVHWDeviceContext* dev,
++                                       uint32_t queue_family)
++      : vk_dev(vk), dev_ctx(dev), qf(queue_family) {
++#if FF_API_VULKAN_SYNC_QUEUES
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++    if (vk_dev && vk_dev->lock_queue) {
++      vk_dev->lock_queue(dev_ctx, qf, 0);
++    }
++#pragma clang diagnostic pop
++#endif
++  }
++  NO_SANITIZE("cfi") ~ScopedVkQueueLock() {
++#if FF_API_VULKAN_SYNC_QUEUES
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++    if (vk_dev && vk_dev->unlock_queue) {
++      vk_dev->unlock_queue(dev_ctx, qf, 0);
++    }
++#pragma clang diagnostic pop
++#endif
++  }
++};
 +
 +gfx::HDRMetadata ExtractHdrMetadata(const AVFrame* av_frame,
 +                                    const gfx::HDRMetadata& fallback) {
@@ -3158,12 +3191,10 @@
 +      .signalSemaphoreCount = sem_count,
 +      .pSignalSemaphores = sem_count > 0 ? sems : nullptr,
 +  };
-+  if (vk_dev->lock_queue) {
-+    vk_dev->lock_queue(frames_ctx->device_ctx, qf, 0);
-+  }
-+  VkResult sr = p.vkQueueSubmit(queue, 1, &si, fence);
-+  if (vk_dev->unlock_queue) {
-+    vk_dev->unlock_queue(frames_ctx->device_ctx, qf, 0);
++  VkResult sr = VK_ERROR_UNKNOWN;
++  {
++    ScopedVkQueueLock lock(vk_dev, frames_ctx->device_ctx, qf);
++    sr = p.vkQueueSubmit(queue, 1, &si, fence);
 +  }
 +  if (sr == VK_SUCCESS) {
 +    src_vk->layout[0] = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
