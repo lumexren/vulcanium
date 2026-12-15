@@ -1553,7 +1553,7 @@
 +#endif  // MEDIA_GPU_VULKAN_VULKAN_VIDEO_DECODER_H_
 --- /dev/null
 +++ b/media/gpu/vulkan/vulkan_video_decoder.cc
-@@ -0,0 +1,2720 @@
+@@ -0,0 +1,2780 @@
 +// Copyright 2026 The Vulcanium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -1625,10 +1625,66 @@
 +#include <libavutil/hwcontext.h>
 +#include <libavutil/hwcontext_drm.h>
 +#include <libavutil/hwcontext_vulkan.h>
++#include <libavutil/mastering_display_metadata.h>
 +#include <libavutil/pixfmt.h>
 +}
 +
 +namespace media {
++
++namespace {
++
++gfx::HDRMetadata ExtractHdrMetadata(const AVFrame* av_frame,
++                                    const gfx::HDRMetadata& fallback) {
++  gfx::HDRMetadata hdr = fallback;
++  if (!av_frame) {
++    return hdr;
++  }
++  if (const AVFrameSideData* mdm_sd = av_frame_get_side_data(
++          av_frame, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA);
++      mdm_sd && mdm_sd->size >= sizeof(AVMasteringDisplayMetadata)) {
++    const auto* mdm =
++        reinterpret_cast<const AVMasteringDisplayMetadata*>(mdm_sd->data);
++    skhdr::MasteringDisplayColorVolume mdcv;
++    if (hdr.HasMDCV()) {
++      mdcv = hdr.GetMDCV();
++    }
++    if (mdm->has_primaries) {
++      mdcv.fDisplayPrimaries = {
++          static_cast<float>(av_q2d(mdm->display_primaries[0][0])),
++          static_cast<float>(av_q2d(mdm->display_primaries[0][1])),
++          static_cast<float>(av_q2d(mdm->display_primaries[1][0])),
++          static_cast<float>(av_q2d(mdm->display_primaries[1][1])),
++          static_cast<float>(av_q2d(mdm->display_primaries[2][0])),
++          static_cast<float>(av_q2d(mdm->display_primaries[2][1])),
++          static_cast<float>(av_q2d(mdm->white_point[0])),
++          static_cast<float>(av_q2d(mdm->white_point[1])),
++      };
++    }
++    if (mdm->has_luminance) {
++      mdcv.fMaximumDisplayMasteringLuminance =
++          static_cast<float>(av_q2d(mdm->max_luminance));
++      mdcv.fMinimumDisplayMasteringLuminance =
++          static_cast<float>(av_q2d(mdm->min_luminance));
++    }
++    if (mdm->has_primaries || mdm->has_luminance) {
++      hdr.SetMDCV(mdcv);
++    }
++  }
++  if (const AVFrameSideData* cll_sd = av_frame_get_side_data(
++          av_frame, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL);
++      cll_sd && cll_sd->size >= sizeof(AVContentLightMetadata)) {
++    const auto* cll =
++        reinterpret_cast<const AVContentLightMetadata*>(cll_sd->data);
++    if (cll->MaxCLL > 0 || cll->MaxFALL > 0) {
++      hdr.SetCLLI(skhdr::ContentLightLevelInformation::MakeUint16(
++          static_cast<uint16_t>(std::min<unsigned>(cll->MaxCLL, 65535u)),
++          static_cast<uint16_t>(std::min<unsigned>(cll->MaxFALL, 65535u))));
++    }
++  }
++  return hdr;
++}
++
++}  // namespace
 +
 +NO_SANITIZE("cfi") __attribute__((noinline))
 +bool ResolveAngleVkFenceProcs(VkDevice* out_device,
@@ -3858,11 +3914,13 @@
 +    }
 +  }
 +
++  const gfx::HDRMetadata hdr_metadata =
++      ExtractHdrMetadata(hw_frame, config_.hdr_metadata());
 +  const size_t max_pool_size = MaxOutputPoolSizeForFrame(coded_size);
 +  if (!chosen && copy_state_->slots.size() < max_pool_size) {
 +    auto new_slot = CreateDmabufSlot(
 +        hw_device_ctx_, vk_dev, *copy_info, w, h, pixel_format, visible_rect,
-+        natural_size, color_space, config_.hdr_metadata(), pts, gpu_slot_sync_);
++        natural_size, color_space, hdr_metadata, pts, gpu_slot_sync_);
 +    if (!new_slot) {
 +      return false;
 +    }
@@ -3893,7 +3951,7 @@
 +    }
 +    wrapped->set_timestamp(pts);
 +    wrapped->set_color_space(color_space);
-+    wrapped->set_hdr_metadata(config_.hdr_metadata());
++    wrapped->set_hdr_metadata(hdr_metadata);
 +    wrapped->metadata().power_efficient = true;
 +    chosen->sync_state->ResetForReuse();
 +    chosen->in_use = true;
@@ -3911,7 +3969,7 @@
 +    // buffer whose GPU backing is freed as soon as the frame is released.
 +    auto temp_slot = CreateDmabufSlot(
 +        hw_device_ctx_, vk_dev, *copy_info, w, h, pixel_format, visible_rect,
-+        natural_size, color_space, config_.hdr_metadata(), pts, gpu_slot_sync_);
++        natural_size, color_space, hdr_metadata, pts, gpu_slot_sync_);
 +    if (!temp_slot) {
 +      return false;
 +    }
@@ -4079,7 +4137,8 @@
 +                video_frame->metadata().tracking_token =
 +                    base::UnguessableToken::Create();
 +                video_frame->set_color_space(color_space);
-+                video_frame->set_hdr_metadata(config_.hdr_metadata());
++                video_frame->set_hdr_metadata(
++                    ExtractHdrMetadata(hw_frame, config_.hdr_metadata()));
 +                auto drm_sync_state = base::MakeRefCounted<SlotSyncState>();
 +                std::unique_ptr<AVFrame, ScopedPtrAVFreeFrame> owned_drm_frame(
 +                    drm_frame);
@@ -4170,7 +4229,8 @@
 +  }
 +
 +  video_frame->set_color_space(color_space);
-+  video_frame->set_hdr_metadata(config_.hdr_metadata());
++  video_frame->set_hdr_metadata(
++      ExtractHdrMetadata(hw_frame, config_.hdr_metadata()));
 +  video_frame->metadata().power_efficient = true;
 +  av_frame_free(&sw_frame);
 +  DrainPendingEmits(/*wait_all=*/true);
@@ -4274,109 +4334,3 @@
 +}
 +
 +}  // namespace media
---- a/media/gpu/BUILD.gn
-+++ b/media/gpu/BUILD.gn
-@@ -179,6 +179,22 @@
-     }
-   }
- 
-+  if (is_linux && enable_vulkan) {
-+    sources += [
-+      "vulkan/vulkan_video_decoder.cc",
-+      "vulkan/vulkan_video_decoder.h",
-+      "vulkan/vulkan_video_device.cc",
-+      "vulkan/vulkan_video_device.h",
-+    ]
-+    deps += [
-+      "//third_party/ffmpeg",
-+      "//third_party/libyuv",
-+      "//third_party/vulkan-headers/src:vulkan_headers",
-+      "//gpu/vulkan",
-+      "//skia",
-+    ]
-+  }
-+
-   if (use_v4l2_codec) {
-     public_deps += [ "//media/gpu/v4l2" ]
-   }
---- a/media/mojo/services/gpu_mojo_media_client_linux.cc
-+++ b/media/mojo/services/gpu_mojo_media_client_linux.cc
-@@ -19,6 +19,9 @@
- #include "media/gpu/chromeos/platform_video_frame_pool.h"
- #include "media/gpu/chromeos/simple_video_frame_converter.h"
- #include "media/gpu/chromeos/video_decoder_pipeline.h"
-+#if BUILDFLAG(ENABLE_VULKAN)
-+#include "media/gpu/vulkan/vulkan_video_decoder.h"
-+#endif
- 
- namespace media {
- 
-@@ -166,6 +169,30 @@
-+ private:
-+  bool ShouldUseVulkanVideoDecode() const {
-+#if BUILDFLAG(ENABLE_VULKAN)
-+    if (!base::FeatureList::IsEnabled(kVulkanVideoDecode)) {
-+      return false;
-+    }
-+    static const bool has_vulkan_decode =
-+        !VulkanVideoDecoder::GetSupportedConfigs().empty();
-+    return has_vulkan_decode;
-+#else
-+    return false;
-+#endif
-+  }
-+
-  protected:
-   std::unique_ptr<VideoDecoder> CreatePlatformVideoDecoder(
-       VideoDecoderTraits& traits) final {
-+#if BUILDFLAG(ENABLE_VULKAN)
-+    if (ShouldUseVulkanVideoDecode()) {
-+      return std::make_unique<VulkanVideoDecoder>(
-+          traits.media_log->Clone(),
-+          MailboxVideoFrameConverter::Create(
-+              gpu_task_runner_, traits.get_command_buffer_stub_cb),
-+          gpu_task_runner_, traits.get_command_buffer_stub_cb);
-+    }
-+#endif
-+
-     const auto decoder_type =
-         GetActualPlatformDecoderImplementation(gpu_preferences_, gpu_info_);
-     // The browser process guarantees this CHECK.
-@@ -204,6 +231,12 @@
-       mojo::PendingRemote<mojom::VideoDecoder> oop_video_decoder,
-       base::OnceCallback<void(mojo::PendingRemote<mojom::VideoDecoder>)> cb)
-       final {
-+#if BUILDFLAG(ENABLE_VULKAN)
-+    if (ShouldUseVulkanVideoDecode()) {
-+      std::move(cb).Run(std::move(oop_video_decoder));
-+      return;
-+    }
-+#endif
-     switch (
-         GetActualPlatformDecoderImplementation(gpu_preferences_, gpu_info_)) {
-       case VideoDecoderType::kOutOfProcess:
-@@ -219,6 +252,11 @@
- 
-   std::optional<SupportedVideoDecoderConfigs>
-   GetPlatformSupportedVideoDecoderConfigs() final {
-+#if BUILDFLAG(ENABLE_VULKAN)
-+    if (ShouldUseVulkanVideoDecode()) {
-+      return VulkanVideoDecoder::GetSupportedConfigs();
-+    }
-+#endif
-     VideoDecoderType decoder_implementation =
-         GetActualPlatformDecoderImplementation(gpu_preferences_, gpu_info_);
-     base::UmaHistogramEnumeration("Media.VaapiLinux.SupportedVideoDecoder",
-@@ -235,6 +273,11 @@
-   }
- 
-   VideoDecoderType GetPlatformDecoderImplementationType() final {
-+#if BUILDFLAG(ENABLE_VULKAN)
-+    if (ShouldUseVulkanVideoDecode()) {
-+      return VideoDecoderType::kVulkan;
-+    }
-+#endif
-     // Determine the preferred decoder based purely on compile-time and run-time
-     // flags. This is not intended to determine whether the selected decoder can
-     // be successfully initialized or used to decode.
-

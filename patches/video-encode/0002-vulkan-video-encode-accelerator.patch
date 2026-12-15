@@ -130,7 +130,7 @@
  #endif  // BUILDFLAG(IS_LINUX)
 --- /dev/null
 +++ b/media/gpu/vulkan/vulkan_video_encode_accelerator.h
-@@ -0,0 +1,127 @@
+@@ -0,0 +1,130 @@
 +// Copyright 2026 The Vulcanium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -216,6 +216,7 @@
 +    raw_ptr<AVPacket> packet = nullptr;
 +    bool key_frame = false;
 +    base::TimeDelta timestamp;
++    uint8_t temporal_idx = 0;
 +  };
 +
 +  bool ConfigureEncoder(const Config& config);
@@ -245,6 +246,8 @@
 +  bool has_error_ = false;
 +  bool logged_zero_copy_ = false;
 +  bool has_submitted_frames_ = false;
++  uint8_t num_temporal_layers_ = 1;
++  uint64_t temporal_frame_index_ = 0;
 +
 +  base::circular_deque<OutputBuffer> available_bitstream_buffers_;
 +  base::circular_deque<PendingOutput> pending_outputs_;
@@ -260,7 +263,7 @@
 +#endif  // MEDIA_GPU_VULKAN_VULKAN_VIDEO_ENCODE_ACCELERATOR_H_
 --- /dev/null
 +++ b/media/gpu/vulkan/vulkan_video_encode_accelerator.cc
-@@ -0,0 +1,3584 @@
+@@ -0,0 +1,3657 @@
 +// Copyright 2026 The Vulcanium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -2774,7 +2777,8 @@
 +  }
 +
 +  const auto add_profile = [&](VideoCodecProfile codec_profile,
-+                               const CodecCapability& cap) {
++                               const CodecCapability& cap,
++                               std::optional<uint8_t> bit_depth = std::nullopt) {
 +    SupportedProfile p;
 +    p.profile = codec_profile;
 +    p.min_resolution = cap.min_size;
@@ -2784,6 +2788,9 @@
 +    p.rate_control_modes =
 +        VideoEncodeAccelerator::kConstantMode |
 +        VideoEncodeAccelerator::kVariableMode;
++    p.scalability_modes = {SVCScalabilityMode::kL1T1, SVCScalabilityMode::kL1T2,
++                           SVCScalabilityMode::kL1T3};
++    p.bit_depth = bit_depth;
 +    p.is_software_codec = false;
 +    profiles.push_back(p);
 +  };
@@ -2802,6 +2809,10 @@
 +  }
 +  if (caps.encode_av1.supported && avcodec_find_encoder_by_name("av1_vulkan")) {
 +    add_profile(AV1PROFILE_PROFILE_MAIN, caps.encode_av1);
++  }
++  if (caps.encode_av1_10bit.supported &&
++      avcodec_find_encoder_by_name("av1_vulkan")) {
++    add_profile(AV1PROFILE_PROFILE_MAIN, caps.encode_av1_10bit, 10);
 +  }
 +
 +  return profiles;
@@ -2858,6 +2869,15 @@
 +            "Unsupported Vulkan encode frame size"};
 +  }
 +
++  uint8_t temporal_layers = 1;
++  if (!config.spatial_layers.empty() &&
++      config.spatial_layers[0].num_of_temporal_layers > 1) {
++    temporal_layers = std::min<uint8_t>(
++        config.spatial_layers[0].num_of_temporal_layers, 3);
++  }
++  num_temporal_layers_ = temporal_layers;
++  temporal_frame_index_ = 0;
++
 +  if (!ConfigureEncoder(config)) {
 +    ReleaseResources();
 +    return EncoderStatus::Codes::kEncoderInitializationError;
@@ -2876,6 +2896,17 @@
 +  info.is_hardware_accelerated = true;
 +  info.supports_native_handle = true;
 +  info.supports_frame_size_change = true;
++  if (num_temporal_layers_ == 2) {
++    info.fps_allocation[0] = {50, 100};
++  } else if (num_temporal_layers_ == 3) {
++    info.fps_allocation[0] = {25, 50, 100};
++  } else {
++    info.fps_allocation[0] = {100};
++  }
++  info.gpu_supported_pixel_formats = {
++      PIXEL_FORMAT_NV12, PIXEL_FORMAT_P010LE, PIXEL_FORMAT_ARGB,
++      PIXEL_FORMAT_XRGB, PIXEL_FORMAT_ABGR,   PIXEL_FORMAT_XBGR,
++      PIXEL_FORMAT_XR30, PIXEL_FORMAT_XB30};
 +  client_->NotifyEncoderInfoChange(info);
 +
 +  client_->RequireBitstreamBuffers(/*input_count=*/2, input_visible_size_,
@@ -2962,12 +2993,16 @@
 +    SetOptionalAVOpt(codec_context_.get(), "rc_mode", "vbr");
 +  }
 +
-+  if (config.require_low_delay) {
++  if (config.require_low_delay || num_temporal_layers_ > 1) {
 +    SetOptionalAVOpt(codec_context_.get(), "tune", "ll");
 +    SetOptionalAVOpt(codec_context_.get(), "usage", "stream");
 +    SetOptionalAVOptInt(codec_context_.get(), "async_depth", 1);
 +  } else {
 +    SetOptionalAVOptInt(codec_context_.get(), "async_depth", 2);
++  }
++  if (config.output_profile >= AV1PROFILE_MIN &&
++      config.output_profile <= AV1PROFILE_MAX && config.require_low_delay) {
++    SetOptionalAVOpt(codec_context_.get(), "usage", "stream");
 +  }
 +  SetOptionalAVOpt(
 +      codec_context_.get(), "content",
@@ -3551,6 +3586,33 @@
 +
 +    const size_t pkt_size = base::checked_cast<size_t>(reusable_packet_->size);
 +    const bool key_frame = (reusable_packet_->flags & AV_PKT_FLAG_KEY) != 0;
++    if (key_frame) {
++      temporal_frame_index_ = 0;
++    }
++    uint8_t temporal_idx = 0;
++    if (num_temporal_layers_ == 2) {
++      temporal_idx = static_cast<uint8_t>(temporal_frame_index_ & 1);
++    } else if (num_temporal_layers_ == 3) {
++      static constexpr uint8_t kL1T3Pattern[4] = {0, 2, 1, 2};
++      temporal_idx = kL1T3Pattern[temporal_frame_index_ & 3];
++    }
++    ++temporal_frame_index_;
++
++    const auto fill_temporal_metadata = [&](BitstreamBufferMetadata& md) {
++      if (num_temporal_layers_ <= 1) {
++        return;
++      }
++      if (active_config_.output_profile >= H264PROFILE_MIN &&
++          active_config_.output_profile <= H264PROFILE_MAX) {
++        md.h264 = H264Metadata{.temporal_idx = temporal_idx,
++                               .layer_sync = (temporal_idx > 0)};
++      } else {
++        md.svc_generic = SVCGenericMetadata{.follow_svc_spec = true,
++                                            .temporal_idx = temporal_idx,
++                                            .spatial_idx = 0};
++      }
++    };
++
 +    base::TimeDelta timestamp;
 +    if (!pending_timestamps_.empty()) {
 +      timestamp = pending_timestamps_.front();
@@ -3578,6 +3640,7 @@
 +      }
 +      av_packet_unref(reusable_packet_);
 +      BitstreamBufferMetadata metadata(pkt_size, key_frame, timestamp);
++      fill_temporal_metadata(metadata);
 +      client_->BitstreamBufferReady(dst.id, metadata);
 +      if (has_error_ || !initialized_ || !codec_context_) {
 +        break;
@@ -3597,6 +3660,7 @@
 +    out.packet = pkt;
 +    out.key_frame = key_frame;
 +    out.timestamp = timestamp;
++    out.temporal_idx = temporal_idx;
 +    pending_outputs_.push_back(std::move(out));
 +  }
 +}
@@ -3647,6 +3711,18 @@
 +      std::memcpy(dst.mapping.memory(), out.packet->data, out_size);
 +    }
 +    BitstreamBufferMetadata metadata(out_size, out.key_frame, out.timestamp);
++    if (num_temporal_layers_ > 1) {
++      if (active_config_.output_profile >= H264PROFILE_MIN &&
++          active_config_.output_profile <= H264PROFILE_MAX) {
++        metadata.h264 = H264Metadata{.temporal_idx = out.temporal_idx,
++                                     .layer_sync = (out.temporal_idx > 0)};
++      } else {
++        metadata.svc_generic = SVCGenericMetadata{
++            .follow_svc_spec = true,
++            .temporal_idx = out.temporal_idx,
++            .spatial_idx = 0};
++      }
++    }
 +    client_->BitstreamBufferReady(dst.id, metadata);
 +    if (has_error_ || !initialized_ || !codec_context_) {
 +      break;
@@ -3845,3 +3921,19 @@
 +}
 +
 +}  // namespace media
+--- a/media/video/video_encode_accelerator_adapter.cc
++++ b/media/video/video_encode_accelerator_adapter.cc
+@@ -692,7 +692,12 @@
+   base::expected<scoped_refptr<VideoFrame>, EncoderStatus> result(
+       scoped_refptr<VideoFrame>(nullptr));
+-  if (use_gpu_buffer)
++  if (use_gpu_buffer) {
+     result = PrepareGpuFrame(frame);
+-  else
++    if (!result.has_value() &&
++        result.error().code() == EncoderStatus::Codes::kOutOfMemoryError) {
++      result = PrepareCpuFrame(frame);
++    }
++  } else {
+     result = PrepareCpuFrame(frame);
++  }

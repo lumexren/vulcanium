@@ -35,7 +35,7 @@
  export class VulkanInfo {
    private vulkanInfo_: Record<string, unknown>;
  
-@@ -86,6 +114,379 @@
+@@ -86,6 +114,399 @@
      return result;
    }
  
@@ -383,7 +383,8 @@
 +          cssClass: hasYcbcr ? 'feature-green' : 'feature-red',
 +        },
 +        {
-+          label: 'RGB->NV12 Shader',
++          label: 'RGB->YUV Shaders',
++          sublabel: computeProcsReady ? 'NV12 + P010 + Scale' : undefined,
 +          value: computeProcsReady ?
 +              'Ready' :
 +              (dedComputeIdx >= 0 || shComputeIdx >= 0 ? 'Available' :
@@ -400,6 +401,25 @@
 +          cssClass: hasMemBudget ? 'feature-green' : 'feature-yellow',
 +        },
 +    );
++
++    if (logMessages) {
++      for (let i = logMessages.length - 1; i >= 0; --i) {
++        const msg = logMessages[i]?.message ?? '';
++        const syncMatch = msg.match(
++            /wp_linux_drm_syncobj_manager_v1 (enabled|disabled)[^)]*nvidia_major=(\d+)/);
++        if (syncMatch) {
++          const enabled = syncMatch[1] === 'enabled';
++          const nvMajor = Number(syncMatch[2]);
++          items.push({
++            label: 'Wayland Explicit Sync',
++            sublabel: nvMajor > 0 ? `NVIDIA ${nvMajor}` : undefined,
++            value: enabled ? 'Enabled' : 'Disabled',
++            cssClass: enabled ? 'feature-green' : 'feature-yellow',
++          });
++          break;
++        }
++      }
++    }
 +
 +    return {
 +      device: deviceName,
