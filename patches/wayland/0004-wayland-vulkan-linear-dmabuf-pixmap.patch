@@ -306,12 +306,16 @@
                                 std::move(scoped_fds[i]));
    }
    handle.modifier = GetFormatModifier();
-@@ -243,17 +429,17 @@
+@@ -243,19 +429,19 @@
  
  void GbmPixmapWayland::CreateDmabufBasedWlBuffer(
      const gfx::OverlayPlaneData& overlay_plane_data) {
--  uint64_t modifier = gbm_bo_->GetFormatModifier();
-+  uint64_t modifier = GetFormatModifier();
+-  const uint64_t modifier = use_implicit_modifier_for_wl_buffer_
+-                                ? DRM_FORMAT_MOD_INVALID
+-                                : gbm_bo_->GetFormatModifier();
++  const uint64_t modifier = use_implicit_modifier_for_wl_buffer_
++                                ? DRM_FORMAT_MOD_INVALID
++                                : GetFormatModifier();
  
    std::vector<uint32_t> strides;
    std::vector<uint32_t> offsets;

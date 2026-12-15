@@ -19,9 +19,9 @@ Run the helper script to inspect `ungoogled-chromium`, `helium`, and `helium-lin
 ```
 
 Also verify:
-- **Chromium official lite tarball**: `https://commondatastorage.googleapis.com/chromium-browser-official/chromium-<VER>-lite.tar.xz`
+- **Chromium official lite tarball**: `https://commondatastorage.googleapis.com/chromium-browser-official/chromium-<VER>-lite.tar.xz` (shared by all three variants: `vulcanium`, `ungoogled-vulcanium`, and `helcanium`).
 - **`crubit` revision**: `CRUBIT_REVISION` in Chromium's `tools/rust/update_rust.py` (or Arch's `chromium` PKGBUILD `_crubit_rev`).
-- **Helium tarballs**: `https://tarballs.imput.net/chromium-<VER>/chromium-<VER>-{base,linux-x64}.tar.zst` (note: since `0.23.0.1`, Linux patches live in `helium/patches`, not `helium-linux/patches`).
+- **Helium**: `imputnet/helium` and `imputnet/helium-linux` revisions (note: since `0.23.0.1`, Linux patches live in `helium/patches`, not `helium-linux/patches`, and `helcanium` uses the shared `chromium-<VER>-lite.tar.xz` tarball — do NOT add `chromium-153-hermetic-python.patch` to `helcanium` since Helium's own `use-system-python3.patch` patches `.gn`).
 
 ## 2. Download Sources & Compute SHA256
 
@@ -30,10 +30,10 @@ Download into `/home/eren/Projects/vulcanium/src/` (shared `SRCDEST`) and comput
 ## 3. Update PKGBUILDs & Fetch Script
 
 1. Update `scripts/fetch-source.sh` default version.
-2. Update `arch/PKGBUILD` (`pkgver`, `pkgrel=1`, `_crubit_rev`, `sha256sums[0]`).
+2. Update `arch/PKGBUILD` and `aur/vulcanium/PKGBUILD` (`pkgver`, `pkgrel=1`, `_crubit_rev`, `sha256sums[0]`).
 3. Update `aur/ungoogled-vulcanium/PKGBUILD` and `aur/helcanium/PKGBUILD`:
-   - Set `pkgver`, `pkgrel=1`, `_crubit_rev`, upstream commit/tag, and `sha256sums`.
-   - Point `vulcanium.git` to `#branch=next` temporarily while testing on `next` (switch back to default `master` before merging PR!).
+   - Set `pkgver`, `pkgrel=1`, `_crubit_rev`, upstream commit/tag, and `sha256sums[0]` (matching the shared `chromium-<VER>-lite.tar.xz`).
+   - Local `./scripts/vulcanium-ctl.sh prepare` sets `VULCANIUM_LOCAL_REPO` to symlink `$srcdir/vulcanium` directly to the local working tree (so there is no need to temporarily rewrite `vulcanium.git` to `#branch=next` during local testing).
    - Keep Arch unbundle fixes in sync with `arch/PKGBUILD` (e.g., `zstd.gn` `group("headers")`, `use_alloc_token=false` for system Clang).
 
 ## 4. Verify Patch Application (`prepare`)

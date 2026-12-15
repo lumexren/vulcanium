@@ -98,6 +98,10 @@ sha256sums=('14785ef091598166f20dcd3b787f0e945929db56150010febecc5c7fdf5349c6'
             '213e50f48b67feb4441078d50b0fd431df34323be15be97c55302d3fdac4483a'
             'SKIP')
 
+if [[ -n "${VULCANIUM_SHARED_SRC:-}" ]]; then
+  noextract+=("chromium-$pkgver-lite.tar.xz" "chromium-launcher-$_launcher_ver.tar.gz")
+fi
+
 if (( _manual_clone )); then
   source[0]=fetch-chromium-release
   sha256sums[0]='2e2f36e3cd1ebc4ad57fd310774a5e5e9db77883d5f9374fedeaabd3c103b819'
@@ -146,6 +150,31 @@ prepare() {
 
   if (( _manual_clone )); then
     ./fetch-chromium-release $pkgver
+  fi
+  if [[ -n "${VULCANIUM_SHARED_SRC:-}" ]]; then
+    if [[ ! -d "$srcdir/chromium-$pkgver" ]]; then
+      if [[ -d "$VULCANIUM_SHARED_SRC/chromium-$pkgver" ]]; then
+        msg2 "Cloning shared Chromium $pkgver source (CoW reflink)"
+        cp -a --reflink=auto "$VULCANIUM_SHARED_SRC/chromium-$pkgver" "$srcdir/chromium-$pkgver"
+      else
+        msg2 "Extracting Chromium $pkgver source"
+        bsdtar -xf "$srcdir/chromium-$pkgver-lite.tar.xz" -C "$srcdir"
+      fi
+    fi
+    if [[ -d "$VULCANIUM_SHARED_SRC/chromium-launcher-$_launcher_ver" ]]; then
+      rm -rf "$srcdir/chromium-launcher-$_launcher_ver"
+      ln -sfn "$VULCANIUM_SHARED_SRC/chromium-launcher-$_launcher_ver" "$srcdir/chromium-launcher-$_launcher_ver"
+    elif [[ ! -d "$srcdir/chromium-launcher-$_launcher_ver" ]]; then
+      bsdtar -xf "$srcdir/chromium-launcher-$_launcher_ver.tar.gz" -C "$srcdir"
+    fi
+    if [[ -d "$VULCANIUM_SHARED_SRC/crubit" ]]; then
+      rm -rf "$srcdir/crubit"
+      ln -sfn "$VULCANIUM_SHARED_SRC/crubit" "$srcdir/crubit"
+    fi
+    if [[ -n "${VULCANIUM_LOCAL_REPO:-}" && -d "$VULCANIUM_LOCAL_REPO" ]]; then
+      rm -rf "$srcdir/vulcanium"
+      ln -sfn "$VULCANIUM_LOCAL_REPO" "$srcdir/vulcanium"
+    fi
   fi
   cd chromium-$pkgver
 
@@ -228,7 +257,7 @@ group("headers") {
 EOF
 
   rm -rf third_party/devtools-frontend/src/node_modules/esbuild/
-  ln -s /usr/lib/node_modules/esbuild/ third_party/devtools-frontend/src/node_modules/esbuild
+  ln -sfn /usr/lib/node_modules/esbuild/ third_party/devtools-frontend/src/node_modules/esbuild
 
   if (( !_system_clang )); then
     # Use prebuilt rust as system rust cannot be used due to the error:
@@ -269,12 +298,12 @@ EOF
            third_party/dawn/tools/golang/linux-amd64/bin \
            third_party/rust-toolchain/crubit/lib/third_party/ \
 
-  ln -s /usr/bin/node third_party/node/linux/node-linux-x64/bin/
-  ln -s /usr/bin/java third_party/jdk/current/bin/
-  ln -s /usr/bin/rustc third_party/rust-toolchain/bin/
-  ln -s /usr/bin/gperf third_party/gperf/cipd/bin/
-  ln -s /usr/bin/go third_party/dawn/tools/golang/linux-amd64/bin/
-  ln -s "$srcdir/crubit" third_party/rust-toolchain/crubit/lib/third_party/crubit
+  ln -sf /usr/bin/node third_party/node/linux/node-linux-x64/bin/
+  ln -sf /usr/bin/java third_party/jdk/current/bin/
+  ln -sf /usr/bin/rustc third_party/rust-toolchain/bin/
+  ln -sf /usr/bin/gperf third_party/gperf/cipd/bin/
+  ln -sf /usr/bin/go third_party/dawn/tools/golang/linux-amd64/bin/
+  ln -sfn "$srcdir/crubit" third_party/rust-toolchain/crubit/lib/third_party/crubit
 
   # Remove bundled libraries for which we will use the system copies; this
   # *should* do what the remove_bundled_libraries.py script does, with the
@@ -306,7 +335,7 @@ EOF
       --header gpu/webgpu/dawn_commit_hash.h
   fi
 
-  cd ../crubit
+  cd "$srcdir/crubit"
   cargo fetch --locked --target host-tuple
 }
 
@@ -428,13 +457,13 @@ build() {
   fi
 
   (
-    cd ../crubit
+    cd "$srcdir/crubit"
     _rustc_libs="$_rust_sysroot/lib/rustlib/$(rustc --print host-tuple)/lib"
     export CARGO_TARGET_DIR=target
     export RUSTC_BOOTSTRAP=1
     export RUSTFLAGS+=" -Clink-args=-Wl,-z,origin -Clink-args=-Wl,-rpath,$_rustc_libs"
     cargo build --frozen --release -p cc_bindings_from_rs --bin cc_bindings_from_rs
-    install -Dm755 -t ../chromium-$pkgver/third_party/rust-toolchain/crubit/bin/ target/release/cc_bindings_from_rs
+    install -Dm755 -t "$srcdir/chromium-$pkgver/third_party/rust-toolchain/crubit/bin/" target/release/cc_bindings_from_rs
   )
 
   msg2 'Configuring Chromium'
