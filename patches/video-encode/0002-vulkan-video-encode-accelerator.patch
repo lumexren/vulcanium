@@ -130,7 +130,7 @@
  #endif  // BUILDFLAG(IS_LINUX)
 --- /dev/null
 +++ b/media/gpu/vulkan/vulkan_video_encode_accelerator.h
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,132 @@
 +// Copyright 2026 The Vulcanium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -245,6 +245,8 @@
 +  bool initialized_ = false;
 +  bool has_error_ = false;
 +  bool logged_zero_copy_ = false;
++  bool has_encoder_slot_ = false;
++  bool logged_encode_path_ = false;
 +  bool has_submitted_frames_ = false;
 +  uint8_t num_temporal_layers_ = 1;
 +  uint64_t temporal_frame_index_ = 0;
@@ -263,7 +265,7 @@
 +#endif  // MEDIA_GPU_VULKAN_VULKAN_VIDEO_ENCODE_ACCELERATOR_H_
 --- /dev/null
 +++ b/media/gpu/vulkan/vulkan_video_encode_accelerator.cc
-@@ -0,0 +1,5255 @@
+@@ -0,0 +1,5414 @@
 +// Copyright 2026 The Vulcanium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -276,6 +278,7 @@
 +
 +#include <algorithm>
 +#include <array>
++#include <cmath>
 +#include <cstring>
 +#include <optional>
 +#include <utility>
@@ -308,6 +311,7 @@
 +#include <libavcodec/avcodec.h>
 +#include <libavutil/hwcontext.h>
 +#include <libavutil/hwcontext_vulkan.h>
++#include <libavutil/mastering_display_metadata.h>
 +#include <libavutil/opt.h>
 +#include <libavutil/pixfmt.h>
 +}
@@ -407,6 +411,73 @@
 +                                                          : AVCOL_RANGE_MPEG;
 +}
 +
++void ApplyHdrMetadata(const std::optional<gfx::HDRMetadata>& hdr_metadata,
++                      AVFrame* frame) {
++  if (!frame) {
++    return;
++  }
++  av_frame_remove_side_data(frame, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA);
++  av_frame_remove_side_data(frame, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL);
++  if (!hdr_metadata) {
++    return;
++  }
++  if (hdr_metadata->HasMDCV()) {
++    const auto& mdcv = hdr_metadata->GetMDCV();
++    if (AVMasteringDisplayMetadata* mdm =
++            av_mastering_display_metadata_create_side_data(frame)) {
++      const auto& dp = mdcv.fDisplayPrimaries;
++      if (std::isfinite(dp.fRX) && std::isfinite(dp.fRY) &&
++          std::isfinite(dp.fGX) && std::isfinite(dp.fGY) &&
++          std::isfinite(dp.fBX) && std::isfinite(dp.fBY) &&
++          std::isfinite(dp.fWX) && std::isfinite(dp.fWY) && dp.fRX > 0.f &&
++          dp.fRY > 0.f && dp.fGX > 0.f && dp.fGY > 0.f && dp.fBX > 0.f &&
++          dp.fBY > 0.f && dp.fWX > 0.f && dp.fWY > 0.f) {
++        mdm->display_primaries[0][0] =
++            av_make_q(static_cast<int>(std::lround(dp.fRX * 50000.0)), 50000);
++        mdm->display_primaries[0][1] =
++            av_make_q(static_cast<int>(std::lround(dp.fRY * 50000.0)), 50000);
++        mdm->display_primaries[1][0] =
++            av_make_q(static_cast<int>(std::lround(dp.fGX * 50000.0)), 50000);
++        mdm->display_primaries[1][1] =
++            av_make_q(static_cast<int>(std::lround(dp.fGY * 50000.0)), 50000);
++        mdm->display_primaries[2][0] =
++            av_make_q(static_cast<int>(std::lround(dp.fBX * 50000.0)), 50000);
++        mdm->display_primaries[2][1] =
++            av_make_q(static_cast<int>(std::lround(dp.fBY * 50000.0)), 50000);
++        mdm->white_point[0] =
++            av_make_q(static_cast<int>(std::lround(dp.fWX * 50000.0)), 50000);
++        mdm->white_point[1] =
++            av_make_q(static_cast<int>(std::lround(dp.fWY * 50000.0)), 50000);
++        mdm->has_primaries = 1;
++      }
++      if (std::isfinite(mdcv.fMaximumDisplayMasteringLuminance) &&
++          mdcv.fMaximumDisplayMasteringLuminance > 0.f &&
++          std::isfinite(mdcv.fMinimumDisplayMasteringLuminance) &&
++          mdcv.fMinimumDisplayMasteringLuminance >= 0.f) {
++        mdm->max_luminance = av_make_q(
++            static_cast<int>(
++                std::lround(mdcv.fMaximumDisplayMasteringLuminance * 10000.0)),
++            10000);
++        mdm->min_luminance = av_make_q(
++            static_cast<int>(
++                std::lround(mdcv.fMinimumDisplayMasteringLuminance * 10000.0)),
++            10000);
++        mdm->has_luminance = 1;
++      }
++    }
++  }
++  if (hdr_metadata->HasCLLI()) {
++    const auto& clli = hdr_metadata->GetCLLI();
++    if (clli.fMaxCLL > 0.f || clli.fMaxFALL > 0.f) {
++      if (AVContentLightMetadata* cll =
++              av_content_light_metadata_create_side_data(frame)) {
++        cll->MaxCLL = clli.getUint16MaxCLL();
++        cll->MaxFALL = clli.getUint16MaxFALL();
++      }
++    }
++  }
++}
++
 +constexpr uint32_t kDefaultGopLength = 60;
 +constexpr size_t kMinOutputBufferSize = 1024 * 1024;
 +
@@ -494,7 +565,8 @@
 +
 +void ApplyDynamicRateAndFramerate(AVCodecContext* ctx,
 +                                  const Bitrate& bitrate,
-+                                  uint32_t framerate) {
++                                  uint32_t framerate,
++                                  bool is_display) {
 +  if (!ctx) {
 +    return;
 +  }
@@ -504,12 +576,19 @@
 +    if (bitrate.mode() == Bitrate::Mode::kConstant) {
 +      ctx->rc_min_rate = target_bps;
 +      ctx->rc_max_rate = target_bps;
-+      ctx->rc_buffer_size = static_cast<int>(target_bps);
++      ctx->rc_buffer_size =
++          is_display ? std::max<int>(static_cast<int>(target_bps / 2),
++                                     256 * 1024)
++                     : static_cast<int>(target_bps);
 +    } else {
 +      ctx->rc_min_rate = 0;
 +      ctx->rc_max_rate =
 +          bitrate.peak_bps() > 0 ? bitrate.peak_bps() : target_bps;
-+      ctx->rc_buffer_size = static_cast<int>(ctx->rc_max_rate);
++      ctx->rc_buffer_size =
++          is_display ? std::max<int>(
++                           static_cast<int>((ctx->rc_max_rate * 3) / 4),
++                           256 * 1024)
++                     : static_cast<int>(ctx->rc_max_rate);
 +    }
 +  }
 +  if (framerate > 0) {
@@ -2881,9 +2960,25 @@
 +    p.vkDestroyShaderModule(dev, state->yuv_shader_p010, nullptr);
 +    state->yuv_shader_p010 = VK_NULL_HANDLE;
 +  }
-+  if (state->pipeline_cache != VK_NULL_HANDLE && p.vkDestroyPipelineCache) {
-+    p.vkDestroyPipelineCache(dev, state->pipeline_cache, nullptr);
-+    state->pipeline_cache = VK_NULL_HANDLE;
++  if (state->pipeline_cache != VK_NULL_HANDLE) {
++    if (p.vkGetPipelineCacheData) {
++      size_t cache_size = 0;
++      if (p.vkGetPipelineCacheData(dev, state->pipeline_cache, &cache_size,
++                                   nullptr) == VK_SUCCESS &&
++          cache_size > 0 && cache_size <= 8 * 1024 * 1024) {
++        std::vector<uint8_t> blob(cache_size);
++        if (p.vkGetPipelineCacheData(dev, state->pipeline_cache, &cache_size,
++                                     blob.data()) == VK_SUCCESS &&
++            cache_size > 0) {
++          blob.resize(cache_size);
++          VulkanVideoDevice::GetInstance()->SavePipelineCacheData(blob);
++        }
++      }
++    }
++    if (p.vkDestroyPipelineCache) {
++      p.vkDestroyPipelineCache(dev, state->pipeline_cache, nullptr);
++      state->pipeline_cache = VK_NULL_HANDLE;
++    }
 +  }
 +  for (auto& slot : state->slots) {
 +    slot.desc_set = VK_NULL_HANDLE;
@@ -2988,8 +3083,12 @@
 +      state->slots[i].desc_set = sets[i];
 +    }
 +    if (state->pipeline_cache == VK_NULL_HANDLE && p.vkCreatePipelineCache) {
++      std::vector<uint8_t> cached_blob =
++          VulkanVideoDevice::GetInstance()->LoadPipelineCacheData();
 +      VkPipelineCacheCreateInfo pcci{
 +          .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
++          .initialDataSize = cached_blob.size(),
++          .pInitialData = cached_blob.empty() ? nullptr : cached_blob.data(),
 +      };
 +      p.vkCreatePipelineCache(dev, &pcci, nullptr, &state->pipeline_cache);
 +    }
@@ -3140,8 +3239,12 @@
 +      state->slots[i].yuv_desc_set = sets[i];
 +    }
 +    if (state->pipeline_cache == VK_NULL_HANDLE && p.vkCreatePipelineCache) {
++      std::vector<uint8_t> cached_blob =
++          VulkanVideoDevice::GetInstance()->LoadPipelineCacheData();
 +      VkPipelineCacheCreateInfo pcci{
 +          .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
++          .initialDataSize = cached_blob.size(),
++          .pInitialData = cached_blob.empty() ? nullptr : cached_blob.data(),
 +      };
 +      p.vkCreatePipelineCache(dev, &pcci, nullptr, &state->pipeline_cache);
 +    }
@@ -4560,6 +4663,7 @@
 +    codec_context_->profile = profile;
 +  }
 +
++  const bool is_display = (config.content_type == Config::ContentType::kDisplay);
 +  int64_t target_bps = config.bitrate.target_bps();
 +  if (target_bps <= 0) {
 +    target_bps = 2000000;
@@ -4568,7 +4672,9 @@
 +  if (config.bitrate.mode() == Bitrate::Mode::kConstant) {
 +    codec_context_->rc_min_rate = target_bps;
 +    codec_context_->rc_max_rate = target_bps;
-+    codec_context_->rc_buffer_size = static_cast<int>(target_bps);
++    codec_context_->rc_buffer_size =
++        is_display ? std::max<int>(static_cast<int>(target_bps / 2), 256 * 1024)
++                   : static_cast<int>(target_bps);
 +    SetOptionalAVOpt(codec_context_.get(), "rc_mode", "cbr");
 +  } else {
 +    codec_context_->rc_min_rate = 0;
@@ -4576,25 +4682,37 @@
 +                                      ? config.bitrate.peak_bps()
 +                                      : target_bps;
 +    codec_context_->rc_buffer_size =
-+        static_cast<int>(codec_context_->rc_max_rate);
++        is_display ? std::max<int>(
++                         static_cast<int>((codec_context_->rc_max_rate * 3) / 4),
++                         256 * 1024)
++                   : static_cast<int>(codec_context_->rc_max_rate);
 +    SetOptionalAVOpt(codec_context_.get(), "rc_mode", "vbr");
 +  }
 +
-+  if (config.require_low_delay || num_temporal_layers_ > 1) {
++  if (config.require_low_delay || num_temporal_layers_ > 1 || is_display) {
 +    SetOptionalAVOpt(codec_context_.get(), "tune", "ll");
-+    SetOptionalAVOpt(codec_context_.get(), "usage", "stream");
-+    SetOptionalAVOptInt(codec_context_.get(), "async_depth", 1);
++    if (config.require_low_delay || num_temporal_layers_ > 1) {
++      SetOptionalAVOpt(codec_context_.get(), "usage", "stream");
++      SetOptionalAVOptInt(codec_context_.get(), "async_depth", 1);
++    } else {
++      SetOptionalAVOptInt(codec_context_.get(), "async_depth", 2);
++    }
 +  } else {
 +    SetOptionalAVOptInt(codec_context_.get(), "async_depth", 2);
++  }
++  if (is_display) {
++    const auto* copy_info = VulkanVideoDevice::GetInstance()->GetCopyInfo();
++    if (copy_info && copy_info->vendor_id == 0x10de) {
++      codec_context_->qmin = 16;
++      codec_context_->qmax = 42;
++    }
 +  }
 +  if (config.output_profile >= AV1PROFILE_MIN &&
 +      config.output_profile <= AV1PROFILE_MAX && config.require_low_delay) {
 +    SetOptionalAVOpt(codec_context_.get(), "usage", "stream");
 +  }
-+  SetOptionalAVOpt(
-+      codec_context_.get(), "content",
-+      config.content_type == Config::ContentType::kDisplay ? "desktop"
-+                                                           : "camera");
++  SetOptionalAVOpt(codec_context_.get(), "content",
++                   is_display ? "desktop" : "camera");
 +
 +  err = avcodec_open2(codec_context_.get(), codec, nullptr);
 +  if (err < 0) {
@@ -4602,6 +4720,12 @@
 +               << encoder_name << ": " << AVErrorToString(err);
 +    return false;
 +  }
++
++  if (!has_encoder_slot_) {
++    has_encoder_slot_ = true;
++    VulkanVideoDevice::GetInstance()->NotifyEncoderOpened();
++  }
++  logged_encode_path_ = false;
 +
 +  VLOG(1) << "VulkanVideoEncodeAccelerator: initialized " << encoder_name
 +          << " (" << codec_context_->width << "x"
@@ -4771,7 +4895,9 @@
 +  }
 +
 +  bool out_disjoint = false;
++  int encode_path_kind = 0;
 +  if (is_rgb_compute) {
++    encode_path_kind = 2;
 +    if (!ConvertRgbDmabufToVkFrame(
 +            vk_dev, *copy_info, copy_state_.get(), &slot, pixmap_handle,
 +            cache_hit ? cache_hit->img : VK_NULL_HANDLE,
@@ -4782,6 +4908,7 @@
 +      return false;
 +    }
 +  } else if (is_yuv_scale) {
++    encode_path_kind = 1;
 +    if (!ScaleYuvDmabufToVkFrame(
 +            vk_dev, *copy_info, copy_state_.get(), &slot, pixmap_handle,
 +            cache_hit ? cache_hit->img : VK_NULL_HANDLE,
@@ -4792,6 +4919,7 @@
 +      return false;
 +    }
 +  } else {
++    encode_path_kind = 0;
 +    VkImage out_img = VK_NULL_HANDLE;
 +    VkDeviceMemory out_mem[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
 +    if (!CopyDmabufToVkFrame(
@@ -4807,6 +4935,18 @@
 +      slot.src_img = out_img;
 +      slot.src_mem[0] = out_mem[0];
 +      slot.src_mem[1] = out_mem[1];
++    }
++  }
++  VulkanVideoDevice::GetInstance()->RecordEncodeFrame(encode_path_kind);
++  if (!logged_encode_path_) {
++    logged_encode_path_ = true;
++    const char* path_label = (encode_path_kind == 2)   ? "RGB->YUV shader"
++                             : (encode_path_kind == 1) ? "YUV GPU scale"
++                                                       : "DMA-BUF 1:1";
++    VLOG(1) << "VulkanVideoEncodeAccelerator active path: " << path_label;
++    if (media_log_) {
++      MEDIA_LOG(INFO, media_log_)
++          << "VulkanVideoEncodeAccelerator active path: " << path_label;
 +    }
 +  }
 +
@@ -5125,6 +5265,17 @@
 +
 +      err = av_hwframe_transfer_data(reusable_hw_frame_, reusable_sw_frame_, 0);
 +    }
++    if (err >= 0) {
++      VulkanVideoDevice::GetInstance()->RecordEncodeFrame(3);
++      if (!logged_encode_path_) {
++        logged_encode_path_ = true;
++        VLOG(1) << "VulkanVideoEncodeAccelerator active path: CPU fallback";
++        if (media_log_) {
++          MEDIA_LOG(INFO, media_log_)
++              << "VulkanVideoEncodeAccelerator active path: CPU fallback";
++        }
++      }
++    }
 +    if (err < 0) {
 +      av_frame_unref(reusable_hw_frame_);
 +      LOG(ERROR) << "VulkanVideoEncodeAccelerator: hwframe upload failed: "
@@ -5136,6 +5287,7 @@
 +  }
 +
 +  ApplyColorMetadata(frame->ColorSpace(), reusable_hw_frame_);
++  ApplyHdrMetadata(frame->hdr_metadata(), reusable_hw_frame_);
 +
 +  reusable_hw_frame_->pts = frame->timestamp().InMicroseconds();
 +  reusable_hw_frame_->pict_type =
@@ -5365,6 +5517,8 @@
 +  if (framerate > 0) {
 +    active_config_.framerate = framerate;
 +  }
++  const bool is_display =
++      (active_config_.content_type == Config::ContentType::kDisplay);
 +  if (size.has_value()) {
 +    if (size->IsEmpty() ||
 +        !ValidateEncodeSize(active_config_.output_profile, *size)) {
@@ -5400,14 +5554,16 @@
 +      VLOG(1) << "VulkanVideoEncodeAccelerator: reconfigured frame size to "
 +              << input_visible_size_.ToString();
 +    } else {
-+      ApplyDynamicRateAndFramerate(codec_context_.get(), bitrate, framerate);
++      ApplyDynamicRateAndFramerate(codec_context_.get(), bitrate, framerate,
++                                   is_display);
 +      available_bitstream_buffers_.clear();
 +    }
 +    client_->RequireBitstreamBuffers(/*input_count=*/2, input_visible_size_,
 +                                     output_buffer_size_);
 +    return;
 +  }
-+  ApplyDynamicRateAndFramerate(codec_context_.get(), bitrate, framerate);
++  ApplyDynamicRateAndFramerate(codec_context_.get(), bitrate, framerate,
++                               is_display);
 +}
 +
 +void VulkanVideoEncodeAccelerator::Flush(FlushCallback flush_callback) {
@@ -5513,6 +5669,11 @@
 +  pending_timestamps_.clear();
 +  initialized_ = false;
 +  logged_zero_copy_ = false;
++  logged_encode_path_ = false;
++  if (has_encoder_slot_) {
++    has_encoder_slot_ = false;
++    VulkanVideoDevice::GetInstance()->NotifyEncoderClosed();
++  }
 +  if (pending_flush_callback_) {
 +    std::move(pending_flush_callback_).Run(false);
 +  }

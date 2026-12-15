@@ -1,6 +1,6 @@
 --- a/content/browser/resources/gpu/vulkan_info.ts
 +++ b/content/browser/resources/gpu/vulkan_info.ts
-@@ -4,6 +4,34 @@
+@@ -4,6 +4,36 @@
  
  import {VulkanInfo_Deserialize} from './vulkan_info.mojom-webui.js';
  
@@ -30,12 +30,14 @@
 +  renderClass: string;
 +  codecs: VulkanDashboardCodec[];
 +  items: VulkanDashboardItem[];
++  telemetryEnabled?: boolean;
++  telemetryPreviewJson?: string;
 +}
 +
  export class VulkanInfo {
    private vulkanInfo_: Record<string, unknown>;
  
-@@ -86,6 +114,399 @@
+@@ -86,6 +114,569 @@
      return result;
    }
  
@@ -43,7 +45,9 @@
 +      videoAcceleratorsInfo?:
 +          Array<{description: string, value: string|number|boolean}>,
 +      featureStatus?: Record<string, string>,
-+      logMessages?: VulkanVideoLogMessage[]): VulkanDashboardData|null {
++      logMessages?: VulkanVideoLogMessage[],
++      telemetryEnabled?: boolean,
++      vulcaniumEnv?: Record<string, unknown>): VulkanDashboardData|null {
 +    const devices =
 +        this.vulkanInfo_['physicalDevices'] as Array<Record<string, unknown>> |
 +        undefined;
@@ -130,6 +134,7 @@
 +    let p010ModCount = '';
 +    let firstP010 = '';
 +    let vramTotalMib = '';
++    let telemetryLine = '';
 +
 +    const parseProbedBlock = (block: string, targetMap: Record<string, CodecCaps>) => {
 +      const re = /([a-z0-9_]+)=([01])\s+(\d+x\d+)/g;
@@ -189,6 +194,8 @@
 +        if (mib) {
 +          vramTotalMib = mib;
 +        }
++      } else if (msg.startsWith('VulkanVideoDevice telemetry:')) {
++        telemetryLine = msg;
 +      }
 +    }
 +
@@ -384,7 +391,11 @@
 +        },
 +        {
 +          label: 'RGB->YUV Shaders',
-+          sublabel: computeProcsReady ? 'NV12 + P010 + Scale' : undefined,
++          sublabel: computeProcsReady ?
++              (telemetryLine.includes('pipeline_cache=disk') ?
++                   'NV12 + P010 + YUV/RGB Scale · Disk Cache' :
++                   'NV12 + P010 + YUV/RGB Scale') :
++              undefined,
 +          value: computeProcsReady ?
 +              'Ready' :
 +              (dedComputeIdx >= 0 || shComputeIdx >= 0 ? 'Available' :
@@ -402,24 +413,184 @@
 +        },
 +    );
 +
++    if (telemetryLine) {
++      const decActive = /decoders=(\d+)/.exec(telemetryLine)?.[1] ?? '0';
++      const encActive = /encoders=(\d+)/.exec(telemetryLine)?.[1] ?? '0';
++      const vramRes = /vram_reserved_mib=(\d+)/.exec(telemetryLine)?.[1];
++      const vramAvail = /vram_avail_mib=(\d+)/.exec(telemetryLine)?.[1];
++      const decDmabuf = Number(/dec_dmabuf=(\d+)/.exec(telemetryLine)?.[1] ?? 0);
++      const decCpu = Number(/dec_cpu=(\d+)/.exec(telemetryLine)?.[1] ?? 0);
++      const enc1to1 = Number(/enc_1to1=(\d+)/.exec(telemetryLine)?.[1] ?? 0);
++      const encYuvScale =
++          Number(/enc_yuv_scale=(\d+)/.exec(telemetryLine)?.[1] ?? 0);
++      const encRgb = Number(/enc_rgb=(\d+)/.exec(telemetryLine)?.[1] ?? 0);
++      const encCpu = Number(/enc_cpu=(\d+)/.exec(telemetryLine)?.[1] ?? 0);
++      const paths: string[] = [];
++      if (decDmabuf > 0) {
++        paths.push(`Dec DMA-BUF:${decDmabuf}`);
++      }
++      if (decCpu > 0) {
++        paths.push(`Dec CPU:${decCpu}`);
++      }
++      if (enc1to1 > 0) {
++        paths.push(`Enc 1:1:${enc1to1}`);
++      }
++      if (encYuvScale > 0) {
++        paths.push(`Enc YUVScale:${encYuvScale}`);
++      }
++      if (encRgb > 0) {
++        paths.push(`Enc RGB:${encRgb}`);
++      }
++      if (encCpu > 0) {
++        paths.push(`Enc CPU:${encCpu}`);
++      }
++      const vramPart = vramRes && vramAvail ?
++          `VRAM ${vramRes}/${vramAvail} MiB` :
++          '';
++      const sublabelParts = [vramPart, ...paths].filter(Boolean);
++      items.push({
++        label: 'Vulkan Video Telemetry',
++        sublabel: sublabelParts.join(' · ') || undefined,
++        value: `Dec: ${decActive} · Enc: ${encActive}`,
++        cssClass: (decCpu > 0 || encCpu > 0) ? 'feature-yellow' :
++                                               'feature-green',
++      });
++    }
++
++    let syncStatusText = 'unknown';
++    let hdrReadyState = false;
++    let foundSync = false;
++    let foundColorMgr = false;
 +    if (logMessages) {
 +      for (let i = logMessages.length - 1; i >= 0; --i) {
 +        const msg = logMessages[i]?.message ?? '';
-+        const syncMatch = msg.match(
-+            /wp_linux_drm_syncobj_manager_v1 (enabled|disabled)[^)]*nvidia_major=(\d+)/);
-+        if (syncMatch) {
-+          const enabled = syncMatch[1] === 'enabled';
-+          const nvMajor = Number(syncMatch[2]);
-+          items.push({
-+            label: 'Wayland Explicit Sync',
-+            sublabel: nvMajor > 0 ? `NVIDIA ${nvMajor}` : undefined,
-+            value: enabled ? 'Enabled' : 'Disabled',
-+            cssClass: enabled ? 'feature-green' : 'feature-yellow',
-+          });
++        if (!foundSync) {
++          const syncMatch = msg.match(
++              /wp_linux_drm_syncobj_manager_v1 (enabled|disabled)[^)]*nvidia_major=(\d+)/);
++          if (syncMatch) {
++            const enabled = syncMatch[1] === 'enabled';
++            const nvMajor = Number(syncMatch[2]);
++            items.push({
++              label: 'Wayland Explicit Sync',
++              sublabel: nvMajor > 0 ? `NVIDIA ${nvMajor}` : undefined,
++              value: enabled ? 'Enabled' : 'Disabled',
++              cssClass: enabled ? 'feature-green' : 'feature-yellow',
++            });
++            syncStatusText = enabled ? 'enabled' : 'disabled';
++            foundSync = true;
++          }
++        }
++        if (!foundColorMgr) {
++          const cmMatch = msg.match(
++              /WaylandWpColorManager: ready \(pq=([01]), hlg=([01]), bt2020=([01]), mdcv=([01]), clli=([01])\)/);
++          if (cmMatch) {
++            const pq = cmMatch[1] === '1';
++            const hlg = cmMatch[2] === '1';
++            const bt2020 = cmMatch[3] === '1';
++            const mdcv = cmMatch[4] === '1';
++            const caps: string[] = [];
++            if (pq) {
++              caps.push('PQ');
++            }
++            if (hlg) {
++              caps.push('HLG');
++            }
++            if (bt2020) {
++              caps.push('BT.2020');
++            }
++            if (mdcv) {
++              caps.push('MDCV');
++            }
++            const hdrReady = pq && bt2020;
++            hdrReadyState = hdrReady;
++            items.push({
++              label: 'Wayland Color Management',
++              sublabel: caps.join(' · ') || 'SDR',
++              value: hdrReady ? 'HDR Ready' : 'SDR Only',
++              cssClass: hdrReady ? 'feature-green' : 'feature-yellow',
++            });
++            foundColorMgr = true;
++          }
++        }
++        if (foundSync && foundColorMgr) {
 +          break;
 +        }
 +      }
 +    }
++
++    const envSync =
++        (vulcaniumEnv?.['waylandExplicitSync'] as string | undefined) ?? '';
++    const envNvMajor =
++        (vulcaniumEnv?.['nvidiaMajor'] as number | undefined) ?? 0;
++    const envHdr = (vulcaniumEnv?.['waylandHdr'] as string | undefined) ?? '';
++    if (!foundSync && envSync && envSync !== 'n/a') {
++      const enabled = envSync === 'enabled';
++      syncStatusText = envSync;
++      items.push({
++        label: 'Wayland Explicit Sync',
++        sublabel: envNvMajor > 0 ? `NVIDIA ${envNvMajor}` : undefined,
++        value: enabled ? 'Enabled' : 'Disabled',
++        cssClass: enabled ? 'feature-green' : 'feature-yellow',
++      });
++    }
++    if (!foundColorMgr && envHdr && envHdr !== 'n/a') {
++      const hdrReady = envHdr === 'supported';
++      hdrReadyState = hdrReady;
++      items.push({
++        label: 'Wayland Color Management',
++        sublabel: (vulcaniumEnv?.['compositor'] as string | undefined) || undefined,
++        value: hdrReady ? 'HDR Ready' : 'Unknown',
++        cssClass: hdrReady ? 'feature-green' : 'feature-yellow',
++      });
++    }
++
++    const telemetryOn = telemetryEnabled ?? true;
++    items.push({
++      label: 'Vulkan Telemetry',
++      sublabel: 'Anonymous GPU/Vulkan · chrome://flags/#vulcanium-telemetry',
++      value: telemetryOn ? 'Enabled' : 'Disabled',
++      cssClass: telemetryOn ? 'feature-green' : 'feature-yellow',
++    });
++
++    const decList = codecs.filter(c => c.decodeBadge).map(c => c.codec);
++    const encList = codecs.filter(c => c.encodeBadge).map(c => c.codec);
++    const nv12Item = items.find(i => i.label === 'NV12 Modifiers');
++    const p010Item = items.find(i => i.label === 'P010 Modifiers');
++    const webgpuVal = featureStatus?.['webgpu'] ?? '';
++    const telemetryPreviewJson = JSON.stringify(
++        {
++          schema_version: 2,
++          distro: (vulcaniumEnv?.['distro'] as string | undefined) || undefined,
++          kernel: (vulcaniumEnv?.['kernel'] as string | undefined) || undefined,
++          session_type:
++              (vulcaniumEnv?.['sessionType'] as string | undefined) || undefined,
++          compositor:
++              (vulcaniumEnv?.['compositor'] as string | undefined) || undefined,
++          gpu_vendor:
++              (vulcaniumEnv?.['gpuVendor'] as string | undefined) || undefined,
++          gpu_device:
++              (vulcaniumEnv?.['gpuDevice'] as string | undefined) || undefined,
++          gpu_name: deviceName,
++          driver_vendor:
++              (vulcaniumEnv?.['driverVendor'] as string | undefined) ||
++              undefined,
++          driver_version:
++              (vulcaniumEnv?.['driverVersion'] as string | undefined) ||
++              undefined,
++          vulkan_api: apiVersion,
++          backend: renderBase || 'OpenGL',
++          webgpu_status: webgpuVal.startsWith('enabled') ? 'enabled' : 'disabled',
++          dmabuf_modifiers: hasDmabufMod ? 'supported' : 'unsupported',
++          nv12_mod: nv12Item?.value ?? 'Unknown',
++          p010_mod: p010Item?.value ?? 'Unknown',
++          decode_10bit: Object.values(decCaps).some(c => c.supported && c.has10Bit),
++          encode_10bit: Object.values(encCaps).some(c => c.supported && c.has10Bit),
++          wayland_explicit_sync: syncStatusText ?? 'unknown',
++          wayland_hdr: hdrReadyState ? 'supported' : (envHdr || 'unknown'),
++          codecs_decode: decList.join(','),
++          codecs_encode: encList.join(','),
++        },
++        null, 2);
 +
 +    return {
 +      device: deviceName,
@@ -429,12 +600,13 @@
 +      renderClass,
 +      codecs,
 +      items,
++      telemetryEnabled: telemetryOn,
++      telemetryPreviewJson,
 +    };
 +  }
-+
+ 
    toString(): string {
      return JSON.stringify(this.vulkanInfo_, null, 2);
-   }
 --- a/content/browser/resources/gpu/info_view.ts
 +++ b/content/browser/resources/gpu/info_view.ts
 @@ -9,6 +9,7 @@
@@ -463,7 +635,7 @@
    workaroundsForHardwareGpu: ['Driver Bug Workarounds for Hardware GPU', 'ul'],
    problemsForHardwareGpu: ['Problems Detected for Hardware GPU', 'ul'],
    logMessages: ['Log Messages', 'ul'],
-@@ -532,10 +533,25 @@
+@@ -532,10 +533,29 @@
      if (gpuInfo) {
        // Not using jstemplate here for blocklist status because we construct
        // href from data, which jstemplate can't seem to do.
@@ -474,7 +646,11 @@
 +          parsedVulkanInfo.getVulkanDashboardData(
 +              gpuInfo.videoAcceleratorsInfo,
 +              gpuInfo.featureStatus?.featureStatus,
-+              browserBridge.logMessages) :
++              browserBridge.logMessages,
++              Boolean((gpuInfo as unknown as Record<string, unknown>)
++                          ['vulcaniumTelemetryEnabled']),
++              (gpuInfo as unknown as Record<string, unknown>)
++                  ['vulcaniumEnv'] as Record<string, unknown>|undefined) :
 +          null;
 +      // </if>
 +
@@ -566,7 +742,7 @@
          createElem(
              'span',
              statusInfo ? {
-@@ -731,6 +760,76 @@
+@@ -731,6 +762,87 @@
        ]));
      }
  
@@ -630,6 +806,17 @@
 +          createElem('span', {textContent: item.value, className: item.cssClass}),
 +        ]));
 +      }
++      if (vulkanDashboard.telemetryPreviewJson) {
++        const details = createElem('details', {className: 'vk-telemetry-details'});
++        details.appendChild(createElem(
++            'summary',
++            {textContent: 'Inspect Anonymous Telemetry JSON'}));
++        details.appendChild(createElem('pre', {
++          className: 'vk-telemetry-pre',
++          textContent: vulkanDashboard.telemetryPreviewJson,
++        }));
++        vkCard.appendChild(details);
++      }
 +
 +      const cards = createElem('div', {className: 'vk-cards'});
 +      cards.appendChild(featuresCard);
@@ -645,7 +832,7 @@
          problems, featureInfo.problems,
 --- a/content/browser/resources/gpu/info_view.html
 +++ b/content/browser/resources/gpu/info_view.html
-@@ -102,6 +102,105 @@
+@@ -102,6 +102,122 @@
      width: 75%;
    }
  
@@ -747,7 +934,49 @@
 +    background: rgba(128, 128, 128, 0.08);
 +    opacity: 0.5;
 +  }
++  .vk-telemetry-details {
++    margin-top: 8px;
++    font-size: 11.5px;
++    opacity: 0.85;
++  }
++  .vk-telemetry-details summary {
++    cursor: pointer;
++    user-select: none;
++  }
++  .vk-telemetry-pre {
++    margin: 6px 0 0;
++    padding: 8px;
++    border-radius: 4px;
++    background: rgba(128, 128, 128, 0.08);
++    font-size: 11px;
++    overflow-x: auto;
++  }
 +
    /*
    This class is used to show text that is only available
    when the user copies text or downloads the report to a file.
+--- a/ui/ozone/platform/wayland/host/wayland_wp_color_manager.cc
++++ b/ui/ozone/platform/wayland/host/wayland_wp_color_manager.cc
+@@ -459,6 +459,22 @@
+ // static
+ void WaylandWpColorManager::OnDone(void* data, wp_color_manager_v1* manager) {
+   auto* self = static_cast<WaylandWpColorManager*>(data);
+   self->ready_ = true;
++  VLOG(1) << "WaylandWpColorManager: ready"
++          << " (pq="
++          << self->IsSupportedTransferFunction(
++                 WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ)
++          << ", hlg="
++          << self->IsSupportedTransferFunction(
++                 WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_HLG)
++          << ", bt2020="
++          << self->IsSupportedPrimaries(WP_COLOR_MANAGER_V1_PRIMARIES_BT2020)
++          << ", mdcv="
++          << self->IsSupportedFeature(
++                 WP_COLOR_MANAGER_V1_FEATURE_SET_MASTERING_DISPLAY_PRIMARIES)
++          << ", clli="
++          << self->IsSupportedFeature(
++                 WP_COLOR_MANAGER_V1_FEATURE_SET_LUMINANCES)
++          << ")";
+   self->observers_.Notify(&Observer::OnColorManagerReady);
+   if (auto* output_manager = self->connection_->wayland_output_manager()) {

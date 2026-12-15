@@ -46,6 +46,12 @@ paru -S vulcanium-bin   # or ungoogled-vulcanium-bin / helcanium-bin
 - `vulcanium` and `ungoogled-vulcanium` share `~/.config/chromium` and `~/.config/vulcanium-flags.conf`, and conflict with `chromium`, `ungoogled-chromium`, and each other.
 - `helcanium` uses `~/.config/net.imput.helium` and `~/.config/helcanium-flags.conf`, conflicts with `helium-browser` (`helium-browser-bin`, `helium-browser-beta-bin`), and can be installed alongside `vulcanium` or `ungoogled-vulcanium`.
 
+## Telemetry
+
+Vulcanium sends a small hardware report once per browser or driver update (GPU vendor/device, driver version, Vulkan/codec capabilities, distro, and Wayland compositor) to help track Linux compatibility. A random local install ID (`~/.config/vulcanium/telemetry_id`, resettable by deleting the file) is used only to avoid duplicate rows; no IP addresses, user accounts, URLs, hardware serials, or cookies are collected or stored.
+
+You can inspect the exact JSON payload at `chrome://gpu`, or disable it anytime via `chrome://flags/#vulcanium-telemetry` or `--disable-features=VulcaniumTelemetry`. Receiver source is in [vulcanium-telemetry](https://github.com/lumexren/vulcanium-telemetry).
+
 ## Build
 
 See [Building from Source](https://github.com/lumexren/vulcanium/wiki/Building-from-Source) on the Wiki and [patches/README.md](patches/README.md) for the patch architecture and target files.

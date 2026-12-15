@@ -25,7 +25,7 @@
  
 --- /dev/null
 +++ b/media/gpu/vulkan/vulkan_video_device.h
-@@ -0,0 +1,246 @@
+@@ -0,0 +1,270 @@
 +// Copyright 2026 The Vulcanium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -93,6 +93,7 @@
 +      vkGetPhysicalDeviceExternalFenceProperties = nullptr;
 +  PFN_vkQueueSubmit vkQueueSubmit = nullptr;
 +  PFN_vkGetDeviceQueue vkGetDeviceQueue = nullptr;
++  PFN_vkGetPhysicalDeviceProperties vkGetPhysicalDeviceProperties = nullptr;
 +  PFN_vkGetPhysicalDeviceMemoryProperties
 +      vkGetPhysicalDeviceMemoryProperties = nullptr;
 +  PFN_vkGetPhysicalDeviceMemoryProperties2
@@ -119,6 +120,7 @@
 +  PFN_vkDestroyPipeline vkDestroyPipeline = nullptr;
 +  PFN_vkCreatePipelineCache vkCreatePipelineCache = nullptr;
 +  PFN_vkDestroyPipelineCache vkDestroyPipelineCache = nullptr;
++  PFN_vkGetPipelineCacheData vkGetPipelineCacheData = nullptr;
 +  PFN_vkCreateDescriptorPool vkCreateDescriptorPool = nullptr;
 +  PFN_vkDestroyDescriptorPool vkDestroyDescriptorPool = nullptr;
 +  PFN_vkAllocateDescriptorSets vkAllocateDescriptorSets = nullptr;
@@ -142,6 +144,10 @@
 +  VkQueue compute_queue = VK_NULL_HANDLE;
 +  bool has_compute_queue = false;
 +  bool compute_procs_ready = false;
++  uint32_t vendor_id = 0;
++  uint32_t device_id = 0;
++  uint32_t driver_version = 0;
++  uint8_t pipeline_cache_uuid[VK_UUID_SIZE]{};
 +  bool has_memory_budget = false;
 +  bool has_sync_fd_fence = false;
 +  bool procs_ready = false;
@@ -206,8 +212,16 @@
 +                                 bool disjoint,
 +                                 uint32_t vk_format,
 +                                 bool supported);
++  std::vector<uint8_t> LoadPipelineCacheData();
++  void SavePipelineCacheData(const std::vector<uint8_t>& blob);
++  void NotifyEncoderOpened();
++  void NotifyEncoderClosed();
++  void RecordDecodeFrame(bool dmabuf_zero_copy);
++  void RecordEncodeFrame(int path_kind);
++  void LogTelemetrySnapshot();
 +
 + private:
++  void LogTelemetrySnapshotWithStats(int decoders, uint64_t reserved_bytes);
 +  friend class base::NoDestructor<VulkanVideoDevice>;
 +  VulkanVideoDevice() = default;
 +  ~VulkanVideoDevice() = delete;
@@ -233,6 +247,16 @@
 +  base::Lock encode_mod_cache_lock_;
 +  base::flat_map<std::tuple<uint64_t, bool, uint32_t>, bool>
 +      encode_import_modifier_cache_;
++
++  base::Lock pipeline_cache_file_lock_;
++  std::atomic<bool> pipeline_cache_loaded_{false};
++  std::atomic<int> active_encoders_{0};
++  std::atomic<uint64_t> decode_dmabuf_frames_{0};
++  std::atomic<uint64_t> decode_cpu_frames_{0};
++  std::atomic<uint64_t> encode_dmabuf_1to1_frames_{0};
++  std::atomic<uint64_t> encode_yuv_scale_frames_{0};
++  std::atomic<uint64_t> encode_rgb_compute_frames_{0};
++  std::atomic<uint64_t> encode_cpu_frames_{0};
 +};
 +
 +MEDIA_GPU_EXPORT bool CreateCopyCmdResources(
@@ -274,7 +298,7 @@
 +#endif  // MEDIA_GPU_VULKAN_VULKAN_VIDEO_DEVICE_H_
 --- /dev/null
 +++ b/media/gpu/vulkan/vulkan_video_device.cc
-@@ -0,0 +1,1144 @@
+@@ -0,0 +1,1375 @@
 +// Copyright 2026 The Vulcanium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -283,8 +307,11 @@
 +
 +#include <drm_fourcc.h>
 +
++#include <unistd.h>
++
 +#include <algorithm>
 +#include <cstdlib>
++#include <cstring>
 +#include <ios>
 +#include <string_view>
 +#include <tuple>
@@ -292,6 +319,8 @@
 +
 +#include "base/compiler_specific.h"
 +#include "base/files/file_descriptor_watcher_posix.h"
++#include "base/files/file_path.h"
++#include "base/files/file_util.h"
 +#include "base/functional/bind.h"
 +#include "base/logging.h"
 +#include "base/message_loop/message_pump_type.h"
@@ -384,6 +413,12 @@
 +          (res == VK_SUCCESS) &&
 +          ((ext_props.externalMemoryProperties.externalMemoryFeatures &
 +            VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) != 0);
++      if (exportable && mp.drmFormatModifier != DRM_FORMAT_MOD_LINEAR) {
++        // Non-linear tiled modifiers (e.g. RADV DCC / ANV CCS) must also
++        // support import when round-tripped across Vulkan/Ozone/Dawn.
++        exportable = ((ext_props.externalMemoryProperties.externalMemoryFeatures &
++                       VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) != 0);
++      }
 +    }
 +    if (!exportable) {
 +      continue;
@@ -456,6 +491,7 @@
 +  LOAD_DEV_PROC(vkDestroyPipeline);
 +  LOAD_DEV_PROC(vkCreatePipelineCache);
 +  LOAD_DEV_PROC(vkDestroyPipelineCache);
++  LOAD_DEV_PROC(vkGetPipelineCacheData);
 +  LOAD_DEV_PROC(vkCreateDescriptorPool);
 +  LOAD_DEV_PROC(vkDestroyDescriptorPool);
 +  LOAD_DEV_PROC(vkAllocateDescriptorSets);
@@ -480,6 +516,7 @@
 +#define LOAD_INST_PROC(name)                              \
 +  info->procs.name = reinterpret_cast<PFN_##name>(        \
 +      vk_dev->get_proc_addr(vk_dev->inst, #name))
++  LOAD_INST_PROC(vkGetPhysicalDeviceProperties);
 +  LOAD_INST_PROC(vkGetPhysicalDeviceMemoryProperties);
 +  LOAD_INST_PROC(vkGetPhysicalDeviceMemoryProperties2);
 +  LOAD_INST_PROC(vkEnumerateDeviceExtensionProperties);
@@ -532,6 +569,15 @@
 +  }
 +
 +  p.vkGetPhysicalDeviceMemoryProperties(vk_dev->phys_dev, &info->mem_props);
++  if (p.vkGetPhysicalDeviceProperties) {
++    VkPhysicalDeviceProperties dev_props{};
++    p.vkGetPhysicalDeviceProperties(vk_dev->phys_dev, &dev_props);
++    info->vendor_id = dev_props.vendorID;
++    info->device_id = dev_props.deviceID;
++    info->driver_version = dev_props.driverVersion;
++    std::memcpy(info->pipeline_cache_uuid, dev_props.pipelineCacheUUID,
++                VK_UUID_SIZE);
++  }
 +
 +  uint64_t total_device_local = 0;
 +  for (uint32_t i = 0; i < info->mem_props.memoryHeapCount; ++i) {
@@ -546,6 +592,9 @@
 +      vk_dev->nb_qf > 0 ? static_cast<uint32_t>(vk_dev->qf[0].idx) : 0u;
 +  bool dedicated_transfer = false;
 +  for (int qi = 0; qi < vk_dev->nb_qf; ++qi) {
++    if (vk_dev->qf[qi].num <= 0) {
++      continue;
++    }
 +    const VkQueueFlags flags = vk_dev->qf[qi].flags;
 +    if ((flags & VK_QUEUE_TRANSFER_BIT) &&
 +        !(flags & VK_QUEUE_GRAPHICS_BIT)) {
@@ -556,6 +605,9 @@
 +  }
 +  if (!dedicated_transfer) {
 +    for (int qi = 0; qi < vk_dev->nb_qf; ++qi) {
++      if (vk_dev->qf[qi].num <= 0) {
++        continue;
++      }
 +      const VkQueueFlags flags = vk_dev->qf[qi].flags;
 +      if (flags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_TRANSFER_BIT)) {
 +        qf = static_cast<uint32_t>(vk_dev->qf[qi].idx);
@@ -573,6 +625,9 @@
 +  bool found_compute = false;
 +  bool dedicated_compute = false;
 +  for (int qi = 0; qi < vk_dev->nb_qf; ++qi) {
++    if (vk_dev->qf[qi].num <= 0) {
++      continue;
++    }
 +    const VkQueueFlags flags = vk_dev->qf[qi].flags;
 +    if ((flags & VK_QUEUE_COMPUTE_BIT) && !(flags & VK_QUEUE_GRAPHICS_BIT)) {
 +      compute_qf = static_cast<uint32_t>(vk_dev->qf[qi].idx);
@@ -583,6 +638,9 @@
 +  }
 +  if (!found_compute) {
 +    for (int qi = 0; qi < vk_dev->nb_qf; ++qi) {
++      if (vk_dev->qf[qi].num <= 0) {
++        continue;
++      }
 +      if (vk_dev->qf[qi].flags & VK_QUEUE_COMPUTE_BIT) {
 +        compute_qf = static_cast<uint32_t>(vk_dev->qf[qi].idx);
 +        found_compute = true;
@@ -626,7 +684,18 @@
 +         VK_EXTERNAL_FENCE_FEATURE_EXPORTABLE_BIT) != 0;
 +  }
 +
-+  VLOG(1) << "VulkanVideoDevice copy queue family=" << info->copy_queue_family
++  const char* vendor_name = "Other";
++  if (info->vendor_id == 0x10de) {
++    vendor_name = "NVIDIA";
++  } else if (info->vendor_id == 0x1002) {
++    vendor_name = "AMD/RADV";
++  } else if (info->vendor_id == 0x8086) {
++    vendor_name = "Intel/ANV";
++  }
++  VLOG(1) << "VulkanVideoDevice copy queue vendor=" << vendor_name
++          << " (0x" << std::hex << info->vendor_id << std::dec
++          << ", drv=" << info->driver_version << ")"
++          << " family=" << info->copy_queue_family
 +          << " dedicated_transfer=" << info->copy_queue_is_dedicated_transfer
 +          << " compute_qf=" << info->compute_queue_family
 +          << " has_compute=" << info->has_compute_queue
@@ -1100,53 +1169,61 @@
 +    }
 +  }
 +
-+  base::AutoLock admission_lock(admission_lock_);
-+  const VulkanVramBudget budget = QueryDeviceLocalVramBudget(vk_dev, copy_info_);
-+  if (budget_out) {
-+    *budget_out = budget;
-+  }
-+  if (active_decoders_ >= GetMaxConcurrentDecodersCap()) {
++  int snapshot_decoders = 0;
++  uint64_t snapshot_reserved = 0;
++  {
++    base::AutoLock admission_lock(admission_lock_);
++    const VulkanVramBudget budget = QueryDeviceLocalVramBudget(vk_dev, copy_info_);
++    if (budget_out) {
++      *budget_out = budget;
++    }
++    if (active_decoders_ >= GetMaxConcurrentDecodersCap()) {
++      if (active_decoders_out) {
++        *active_decoders_out = active_decoders_;
++      }
++      return false;
++    }
++
++    bool admitted = false;
++    if (budget.live_budget_supported && budget.budget_bytes > 0) {
++      constexpr uint64_t kMinHeadroomBytes = uint64_t{128} * 1024 * 1024;
++      constexpr uint64_t kMaxHeadroomBytes = uint64_t{512} * 1024 * 1024;
++      const uint64_t headroom =
++          budget.total_device_local_bytes > 0
++              ? std::clamp<uint64_t>(budget.total_device_local_bytes / 8,
++                                     kMinHeadroomBytes, kMaxHeadroomBytes)
++              : kMinHeadroomBytes;
++      const uint64_t effective_available =
++          budget.available_bytes > pending_unallocated_vram_bytes_
++              ? budget.available_bytes - pending_unallocated_vram_bytes_
++              : 0ULL;
++      admitted = (effective_available >= estimated_bytes + headroom);
++    } else if (budget.total_device_local_bytes > 0) {
++      const uint64_t max_static_vram =
++          (budget.total_device_local_bytes * 40ULL) / 100ULL;
++      admitted =
++          (total_estimated_vram_bytes_ + estimated_bytes <= max_static_vram);
++    } else {
++      admitted = (active_decoders_ < 8);
++    }
++
++    if (!admitted) {
++      if (active_decoders_out) {
++        *active_decoders_out = active_decoders_;
++      }
++      return false;
++    }
++
++    ++active_decoders_;
++    total_estimated_vram_bytes_ += estimated_bytes;
++    pending_unallocated_vram_bytes_ += estimated_bytes;
 +    if (active_decoders_out) {
 +      *active_decoders_out = active_decoders_;
 +    }
-+    return false;
++    snapshot_decoders = active_decoders_;
++    snapshot_reserved = total_estimated_vram_bytes_;
 +  }
-+
-+  bool admitted = false;
-+  if (budget.live_budget_supported && budget.budget_bytes > 0) {
-+    constexpr uint64_t kMinHeadroomBytes = uint64_t{128} * 1024 * 1024;
-+    constexpr uint64_t kMaxHeadroomBytes = uint64_t{512} * 1024 * 1024;
-+    const uint64_t headroom =
-+        budget.total_device_local_bytes > 0
-+            ? std::clamp<uint64_t>(budget.total_device_local_bytes / 8,
-+                                   kMinHeadroomBytes, kMaxHeadroomBytes)
-+            : kMinHeadroomBytes;
-+    const uint64_t effective_available =
-+        budget.available_bytes > pending_unallocated_vram_bytes_
-+            ? budget.available_bytes - pending_unallocated_vram_bytes_
-+            : 0ULL;
-+    admitted = (effective_available >= estimated_bytes + headroom);
-+  } else if (budget.total_device_local_bytes > 0) {
-+    const uint64_t max_static_vram =
-+        (budget.total_device_local_bytes * 40ULL) / 100ULL;
-+    admitted = (total_estimated_vram_bytes_ + estimated_bytes <= max_static_vram);
-+  } else {
-+    admitted = (active_decoders_ < 8);
-+  }
-+
-+  if (!admitted) {
-+    if (active_decoders_out) {
-+      *active_decoders_out = active_decoders_;
-+    }
-+    return false;
-+  }
-+
-+  ++active_decoders_;
-+  total_estimated_vram_bytes_ += estimated_bytes;
-+  pending_unallocated_vram_bytes_ += estimated_bytes;
-+  if (active_decoders_out) {
-+    *active_decoders_out = active_decoders_;
-+  }
++  LogTelemetrySnapshotWithStats(snapshot_decoders, snapshot_reserved);
 +  return true;
 +}
 +
@@ -1163,20 +1240,27 @@
 +void VulkanVideoDevice::ReleaseDecoderAdmission(
 +    uint64_t reserved_bytes,
 +    uint64_t remaining_pending_bytes) {
-+  base::AutoLock admission_lock(admission_lock_);
-+  if (active_decoders_ > 0) {
-+    --active_decoders_;
++  int snapshot_decoders = 0;
++  uint64_t snapshot_reserved = 0;
++  {
++    base::AutoLock admission_lock(admission_lock_);
++    if (active_decoders_ > 0) {
++      --active_decoders_;
++    }
++    if (total_estimated_vram_bytes_ > reserved_bytes) {
++      total_estimated_vram_bytes_ -= reserved_bytes;
++    } else {
++      total_estimated_vram_bytes_ = 0;
++    }
++    if (pending_unallocated_vram_bytes_ > remaining_pending_bytes) {
++      pending_unallocated_vram_bytes_ -= remaining_pending_bytes;
++    } else {
++      pending_unallocated_vram_bytes_ = 0;
++    }
++    snapshot_decoders = active_decoders_;
++    snapshot_reserved = total_estimated_vram_bytes_;
 +  }
-+  if (total_estimated_vram_bytes_ > reserved_bytes) {
-+    total_estimated_vram_bytes_ -= reserved_bytes;
-+  } else {
-+    total_estimated_vram_bytes_ = 0;
-+  }
-+  if (pending_unallocated_vram_bytes_ > remaining_pending_bytes) {
-+    pending_unallocated_vram_bytes_ -= remaining_pending_bytes;
-+  } else {
-+    pending_unallocated_vram_bytes_ = 0;
-+  }
++  LogTelemetrySnapshotWithStats(snapshot_decoders, snapshot_reserved);
 +}
 +
 +void VulkanVideoDevice::WatchSyncFdReadable(
@@ -1261,6 +1345,177 @@
 +  base::AutoLock lock(encode_mod_cache_lock_);
 +  encode_import_modifier_cache_.emplace(
 +      std::make_tuple(modifier, disjoint, vk_format), supported);
++}
++
++namespace {
++
++struct VkPipelineCacheFileHeader {
++  char magic[4];
++  uint32_t version;
++  uint32_t vendor_id;
++  uint32_t device_id;
++  uint32_t driver_version;
++  uint8_t uuid[VK_UUID_SIZE];
++};
++
++base::FilePath GetPipelineCachePath() {
++  if (const char* xdg = std::getenv("XDG_CACHE_HOME"); xdg && *xdg) {
++    return base::FilePath(xdg).Append("vulcanium").Append(
++        "vk_video_pipeline_cache.bin");
++  }
++  if (const char* home = std::getenv("HOME"); home && *home) {
++    return base::FilePath(home)
++        .Append(".cache")
++        .Append("vulcanium")
++        .Append("vk_video_pipeline_cache.bin");
++  }
++  return base::FilePath("/tmp").Append(
++      "vulcanium-vk-cache-" + base::NumberToString(getuid()) + ".bin");
++}
++
++}  // namespace
++
++std::vector<uint8_t> VulkanVideoDevice::LoadPipelineCacheData() {
++  base::AutoLock lock(pipeline_cache_file_lock_);
++  const base::FilePath path = GetPipelineCachePath();
++  constexpr size_t kMaxCacheSize = 8 * 1024 * 1024;
++  std::string raw;
++  if (!base::ReadFileToStringWithMaxSize(
++          path, &raw, sizeof(VkPipelineCacheFileHeader) + kMaxCacheSize)) {
++    return {};
++  }
++  if (raw.size() <= sizeof(VkPipelineCacheFileHeader)) {
++    return {};
++  }
++  VkPipelineCacheFileHeader hdr{};
++  std::memcpy(&hdr, raw.data(), sizeof(hdr));
++  if (std::memcmp(hdr.magic, "VKVC", 4) != 0 || hdr.version != 1 ||
++      hdr.vendor_id != copy_info_.vendor_id ||
++      hdr.device_id != copy_info_.device_id ||
++      hdr.driver_version != copy_info_.driver_version ||
++      std::memcmp(hdr.uuid, copy_info_.pipeline_cache_uuid, VK_UUID_SIZE) !=
++          0) {
++    VLOG(1) << "VulkanVideoDevice: pipeline cache header mismatch, ignoring";
++    return {};
++  }
++  const size_t payload_size = raw.size() - sizeof(VkPipelineCacheFileHeader);
++  std::vector<uint8_t> out(payload_size);
++  std::memcpy(out.data(), raw.data() + sizeof(VkPipelineCacheFileHeader),
++              payload_size);
++  pipeline_cache_loaded_.store(true, std::memory_order_relaxed);
++  VLOG(1) << "VulkanVideoDevice: loaded persistent VkPipelineCache ("
++          << payload_size << " bytes) from " << path.value();
++  return out;
++}
++
++void VulkanVideoDevice::SavePipelineCacheData(const std::vector<uint8_t>& blob) {
++  constexpr size_t kMaxCacheSize = 8 * 1024 * 1024;
++  if (blob.empty() || blob.size() > kMaxCacheSize) {
++    return;
++  }
++  base::AutoLock lock(pipeline_cache_file_lock_);
++  const base::FilePath path = GetPipelineCachePath();
++  if (!base::CreateDirectory(path.DirName())) {
++    VLOG(1) << "VulkanVideoDevice: failed to create cache dir "
++            << path.DirName().value();
++    return;
++  }
++  VkPipelineCacheFileHeader hdr{};
++  std::memcpy(hdr.magic, "VKVC", 4);
++  hdr.version = 1;
++  hdr.vendor_id = copy_info_.vendor_id;
++  hdr.device_id = copy_info_.device_id;
++  hdr.driver_version = copy_info_.driver_version;
++  std::memcpy(hdr.uuid, copy_info_.pipeline_cache_uuid, VK_UUID_SIZE);
++
++  std::string buf;
++  buf.resize(sizeof(hdr) + blob.size());
++  std::memcpy(buf.data(), &hdr, sizeof(hdr));
++  std::memcpy(buf.data() + sizeof(hdr), blob.data(), blob.size());
++
++  const base::FilePath tmp_path(path.value() + ".tmp");
++  if (!base::WriteFile(tmp_path, buf) ||
++      !base::ReplaceFile(tmp_path, path, nullptr)) {
++    base::DeleteFile(tmp_path);
++    VLOG(1) << "VulkanVideoDevice: unable to persist VkPipelineCache to "
++            << path.value();
++    return;
++  }
++  pipeline_cache_loaded_.store(true, std::memory_order_relaxed);
++}
++
++void VulkanVideoDevice::NotifyEncoderOpened() {
++  active_encoders_.fetch_add(1, std::memory_order_relaxed);
++  LogTelemetrySnapshot();
++}
++
++void VulkanVideoDevice::NotifyEncoderClosed() {
++  int prev = active_encoders_.load(std::memory_order_relaxed);
++  while (prev > 0 && !active_encoders_.compare_exchange_weak(
++                         prev, prev - 1, std::memory_order_relaxed)) {
++  }
++  LogTelemetrySnapshot();
++}
++
++void VulkanVideoDevice::RecordDecodeFrame(bool dmabuf_zero_copy) {
++  if (dmabuf_zero_copy) {
++    decode_dmabuf_frames_.fetch_add(1, std::memory_order_relaxed);
++  } else {
++    decode_cpu_frames_.fetch_add(1, std::memory_order_relaxed);
++  }
++}
++
++void VulkanVideoDevice::RecordEncodeFrame(int path_kind) {
++  switch (path_kind) {
++    case 0:
++      encode_dmabuf_1to1_frames_.fetch_add(1, std::memory_order_relaxed);
++      break;
++    case 1:
++      encode_yuv_scale_frames_.fetch_add(1, std::memory_order_relaxed);
++      break;
++    case 2:
++      encode_rgb_compute_frames_.fetch_add(1, std::memory_order_relaxed);
++      break;
++    default:
++      encode_cpu_frames_.fetch_add(1, std::memory_order_relaxed);
++      break;
++  }
++}
++
++void VulkanVideoDevice::LogTelemetrySnapshot() {
++  int decoders = 0;
++  uint64_t reserved_bytes = 0;
++  {
++    base::AutoLock lock(admission_lock_);
++    decoders = active_decoders_;
++    reserved_bytes = total_estimated_vram_bytes_;
++  }
++  LogTelemetrySnapshotWithStats(decoders, reserved_bytes);
++}
++
++void VulkanVideoDevice::LogTelemetrySnapshotWithStats(int decoders,
++                                                      uint64_t reserved_bytes) {
++  const VulkanVramBudget budget = QueryVramBudget();
++  VLOG(1) << "VulkanVideoDevice telemetry: decoders=" << decoders
++          << " encoders=" << active_encoders_.load(std::memory_order_relaxed)
++          << " vram_reserved_mib=" << (reserved_bytes / (1024 * 1024))
++          << " vram_avail_mib=" << (budget.available_bytes / (1024 * 1024))
++          << " dec_dmabuf="
++          << decode_dmabuf_frames_.load(std::memory_order_relaxed)
++          << " dec_cpu="
++          << decode_cpu_frames_.load(std::memory_order_relaxed)
++          << " enc_1to1="
++          << encode_dmabuf_1to1_frames_.load(std::memory_order_relaxed)
++          << " enc_yuv_scale="
++          << encode_yuv_scale_frames_.load(std::memory_order_relaxed)
++          << " enc_rgb="
++          << encode_rgb_compute_frames_.load(std::memory_order_relaxed)
++          << " enc_cpu="
++          << encode_cpu_frames_.load(std::memory_order_relaxed)
++          << " pipeline_cache="
++          << (pipeline_cache_loaded_.load(std::memory_order_relaxed)
++                  ? "disk"
++                  : "memory");
 +}
 +
 +NO_SANITIZE("cfi") __attribute__((noinline))
@@ -1421,7 +1676,7 @@
 +}  // namespace media
 --- /dev/null
 +++ b/media/gpu/vulkan/vulkan_video_decoder.h
-@@ -0,0 +1,133 @@
+@@ -0,0 +1,136 @@
 +// Copyright 2026 The Vulcanium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -1499,7 +1754,8 @@
 +  void Reset(base::OnceClosure closure) override;
 +
 + private:
-+  bool ConfigureVulkanDecoder(const VideoDecoderConfig& config);
++  bool ConfigureVulkanDecoder(const VideoDecoderConfig& config,
++                              bool low_delay);
 +  void ReleaseResources();
 +  void ReleaseIdleOutputSlots(size_t keep_slots = 0);
 +  bool DrainDecodedFrames();
@@ -1542,6 +1798,8 @@
 +  uint64_t zero_wait_emits_ = 0;
 +  uint64_t waited_emits_ = 0;
 +  bool logged_async_copy_ = false;
++  bool low_delay_ = false;
++  bool logged_decode_path_ = false;
 +  bool has_decoder_slot_ = false;
 +  uint64_t reserved_vram_bytes_ = 0;
 +  uint64_t pending_dpb_vram_bytes_ = 0;
@@ -1557,7 +1815,7 @@
 +#endif  // MEDIA_GPU_VULKAN_VULKAN_VIDEO_DECODER_H_
 --- /dev/null
 +++ b/media/gpu/vulkan/vulkan_video_decoder.cc
-@@ -0,0 +1,2807 @@
+@@ -0,0 +1,2846 @@
 +// Copyright 2026 The Vulcanium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -3454,7 +3712,8 @@
 +  if (initialized_ && codec_context_ && config_.codec() == config.codec() &&
 +      config_.profile() == config.profile() &&
 +      config_.coded_size() == config.coded_size() &&
-+      config_.extra_data() == config.extra_data()) {
++      config_.extra_data() == config.extra_data() &&
++      low_delay_ == low_delay) {
 +    DiscardPendingEmits();
 +    if (frame_converter_) {
 +      frame_converter_->AbortPendingFrames();
@@ -3463,6 +3722,7 @@
 +    config_ = config;
 +    output_cb_ = output_cb;
 +    eos_reached_ = false;
++    logged_decode_path_ = false;
 +    if (media_log_) {
 +      media_log_->SetProperty<MediaLogProperty::kVideoDecoderName>(
 +          GetDecoderType());
@@ -3472,12 +3732,14 @@
 +    return;
 +  }
 +
-+  if (!ConfigureVulkanDecoder(config)) {
++  if (!ConfigureVulkanDecoder(config, low_delay)) {
 +    std::move(bound_init_cb).Run(DecoderStatus::Codes::kUnsupportedConfig);
 +    return;
 +  }
 +
 +  config_ = config;
++  low_delay_ = low_delay;
++  logged_decode_path_ = false;
 +  output_cb_ = output_cb;
 +  if (frame_converter_ && !converter_initialized_) {
 +    frame_converter_->Initialize(
@@ -3497,13 +3759,15 @@
 +    MEDIA_LOG(INFO, media_log_)
 +        << "Initialized VulkanVideoDecoder for "
 +        << GetCodecName(config.codec()) << " ("
-+        << config.coded_size().ToString() << ")";
++        << config.coded_size().ToString() << (low_delay ? ", low_delay=1" : "")
++        << ")";
 +  }
 +  std::move(bound_init_cb).Run(DecoderStatus::Codes::kOk);
 +}
 +
 +bool VulkanVideoDecoder::ConfigureVulkanDecoder(
-+    const VideoDecoderConfig& config) {
++    const VideoDecoderConfig& config,
++    bool low_delay) {
 +  ReleaseResources();
 +
 +  hw_device_ctx_ = VulkanVideoDevice::GetInstance()->AcquireDevice();
@@ -3555,6 +3819,10 @@
 +  codec_context_->hw_device_ctx = av_buffer_ref(hw_device_ctx_);
 +  codec_context_->get_format = GetVulkanHwFormat;
 +  codec_context_->pkt_timebase = AVRational{1, 1000000};
++  if (low_delay) {
++    codec_context_->flags |= AV_CODEC_FLAG_LOW_DELAY;
++    codec_context_->flags2 |= AV_CODEC_FLAG2_FAST;
++  }
 +
 +  const AVCodec* codec = avcodec_find_decoder(codec_context_->codec_id);
 +  if (!codec) {
@@ -3571,7 +3839,7 @@
 +    return false;
 +  }
 +  VLOG(1) << "VulkanVideoDecoder: initialized " << codec->name << " for "
-+          << GetCodecName(config.codec());
++          << GetCodecName(config.codec()) << " (low_delay=" << low_delay << ")";
 +
 +  return true;
 +}
@@ -4193,6 +4461,16 @@
 +                    current_unpooled_origin_ = nullptr;
 +                    current_unpooled_sync_state_.reset();
 +                  }
++                  VulkanVideoDevice::GetInstance()->RecordDecodeFrame(
++                      /*dmabuf_zero_copy=*/true);
++                  if (!logged_decode_path_) {
++                    logged_decode_path_ = true;
++                    if (media_log_) {
++                      MEDIA_LOG(INFO, media_log_)
++                          << "VulkanVideoDecoder active path: DMA-BUF zero-copy"
++                          << (low_delay_ ? " (low-delay)" : "");
++                    }
++                  }
 +                  return true;
 +                }
 +              }
@@ -4209,6 +4487,16 @@
 +  if (hw_frame->format == AV_PIX_FMT_VULKAN && frame_converter_) {
 +    if (EmitGpuCopyFrameAsync(hw_frame, pixel_format, visible_rect,
 +                              natural_size, color_space, pts)) {
++      VulkanVideoDevice::GetInstance()->RecordDecodeFrame(
++          /*dmabuf_zero_copy=*/true);
++      if (!logged_decode_path_) {
++        logged_decode_path_ = true;
++        if (media_log_) {
++          MEDIA_LOG(INFO, media_log_)
++              << "VulkanVideoDecoder active path: DMA-BUF zero-copy"
++              << (low_delay_ ? " (low-delay)" : "");
++        }
++      }
 +      return true;
 +    }
 +    static bool logged_fb = false;
@@ -4265,6 +4553,15 @@
 +  video_frame->metadata().power_efficient = true;
 +  av_frame_free(&sw_frame);
 +  DrainPendingEmits(/*wait_all=*/true);
++  VulkanVideoDevice::GetInstance()->RecordDecodeFrame(
++      /*dmabuf_zero_copy=*/false);
++  if (!logged_decode_path_) {
++    logged_decode_path_ = true;
++    if (media_log_) {
++      MEDIA_LOG(INFO, media_log_)
++          << "VulkanVideoDecoder active path: CPU fallback";
++    }
++  }
 +  output_cb_.Run(std::move(video_frame));
 +  return true;
 +}
