@@ -62,7 +62,7 @@
  
  namespace ui {
  
-@@ -154,27 +155,194 @@
+@@ -154,27 +161,198 @@
    return true;
  }
  
@@ -96,9 +96,13 @@
 +    return false;
 +  }
 +
-+  constexpr VkImageUsageFlags kUsage =
-+      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-+      VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
++  VkImageUsageFlags vk_usage =
++      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
++      VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
++  if (usage.empty() || usage.Has(NativePixmapUsage::kRendering) ||
++      usage.Has(NativePixmapUsage::kScanout)) {
++    vk_usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
++  }
 +
 +  const auto try_allocate = [&](std::vector<uint64_t> mods)
 +      -> std::optional<gfx::NativePixmapHandle> {
@@ -106,7 +110,7 @@
 +      return std::nullopt;
 +    }
 +    auto vk_image = gpu::VulkanImage::CreateWithExternalMemoryAndModifiers(
-+        device_queue, size, vk_format, std::move(mods), kUsage, 0);
++        device_queue, size, vk_format, std::move(mods), vk_usage, 0);
 +    if (!vk_image) {
 +      return std::nullopt;
 +    }
@@ -257,7 +261,7 @@
    return gbm_bo_->GetNumPlanes();
  }
  
-@@ -185,18 +359,30 @@
+@@ -185,18 +363,30 @@
  }
  
  uint64_t GbmPixmapWayland::GetFormatModifier() const {
@@ -288,7 +292,7 @@
    return gbm_bo_->GetHandle();
  }
  
-@@ -228,7 +414,7 @@
+@@ -228,7 +418,7 @@
  gfx::NativePixmapHandle GbmPixmapWayland::ExportHandle() const {
    gfx::NativePixmapHandle handle;
  
@@ -297,7 +301,7 @@
    std::vector<base::ScopedFD> scoped_fds(num_planes);
    for (size_t i = 0; i < num_planes; ++i) {
      scoped_fds[i] = base::ScopedFD(HANDLE_EINTR(dup(GetDmaBufFd(i))));
-@@ -240,7 +426,7 @@
+@@ -240,7 +430,7 @@
  
    for (size_t i = 0; i < num_planes; ++i) {
      handle.planes.emplace_back(GetDmaBufPitch(i), GetDmaBufOffset(i),
@@ -306,7 +310,7 @@
                                 std::move(scoped_fds[i]));
    }
    handle.modifier = GetFormatModifier();
-@@ -243,19 +429,19 @@
+@@ -243,19 +433,19 @@
  
  void GbmPixmapWayland::CreateDmabufBasedWlBuffer(
      const gfx::OverlayPlaneData& overlay_plane_data) {
@@ -330,7 +334,7 @@
    for (size_t i = 0; i < plane_count; ++i) {
      strides.push_back(GetDmaBufPitch(i));
      offsets.push_back(GetDmaBufOffset(i));
-@@ -269,7 +455,9 @@
+@@ -269,7 +459,9 @@
    // The wl_buffer must be destroyed once this pixmap is destroyed.
    created_wl_buffer_ = true;
  

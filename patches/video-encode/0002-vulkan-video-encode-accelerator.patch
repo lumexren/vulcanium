@@ -274,7 +274,7 @@
 +#endif  // MEDIA_GPU_VULKAN_VULKAN_VIDEO_ENCODE_ACCELERATOR_H_
 --- /dev/null
 +++ b/media/gpu/vulkan/vulkan_video_encode_accelerator.cc
-@@ -0,0 +1,5588 @@
+@@ -0,0 +1,5601 @@
 +// Copyright 2026 The Vulcanium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -3481,8 +3481,6 @@
 +    }
 +
 +    const int num_allocs = disjoint ? 2 : 1;
-+    std::vector<VkBindImagePlaneMemoryInfo> plane_binds;
-+    std::vector<VkBindImageMemoryInfo> bind_infos;
 +    for (int i = 0; i < num_allocs; ++i) {
 +      int fd = handle.planes[i].fd.get();
 +      if (fd < 0) {
@@ -3557,23 +3555,24 @@
 +      }
 +    }
 +    if (disjoint) {
-+      plane_binds.push_back({
-+          .sType = VK_STRUCTURE_TYPE_BIND_IMAGE_PLANE_MEMORY_INFO,
-+          .planeAspect = VK_IMAGE_ASPECT_PLANE_0_BIT,
-+      });
-+      plane_binds.push_back({
-+          .sType = VK_STRUCTURE_TYPE_BIND_IMAGE_PLANE_MEMORY_INFO,
-+          .planeAspect = VK_IMAGE_ASPECT_PLANE_1_BIT,
-+      });
-+      for (int i = 0; i < 2; ++i) {
-+        bind_infos.push_back({
-+            .sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO,
-+            .pNext = &plane_binds[i],
-+            .image = src_img,
-+            .memory = src_mem[i],
-+            .memoryOffset = 0,
-+        });
-+      }
++      std::array<VkBindImagePlaneMemoryInfo, 2> plane_binds = {{
++          {.sType = VK_STRUCTURE_TYPE_BIND_IMAGE_PLANE_MEMORY_INFO,
++           .planeAspect = VK_IMAGE_ASPECT_PLANE_0_BIT},
++          {.sType = VK_STRUCTURE_TYPE_BIND_IMAGE_PLANE_MEMORY_INFO,
++           .planeAspect = VK_IMAGE_ASPECT_PLANE_1_BIT},
++      }};
++      std::array<VkBindImageMemoryInfo, 2> bind_infos = {{
++          {.sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO,
++           .pNext = &plane_binds[0],
++           .image = src_img,
++           .memory = src_mem[0],
++           .memoryOffset = 0},
++          {.sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO,
++           .pNext = &plane_binds[1],
++           .image = src_img,
++           .memory = src_mem[1],
++           .memoryOffset = 0},
++      }};
 +      if (!p.vkBindImageMemory2 ||
 +          p.vkBindImageMemory2(dev, 2, bind_infos.data()) != VK_SUCCESS) {
 +        CleanupDmabufImport(dev, p, &src_img, src_mem);
@@ -5422,6 +5421,20 @@
 +  has_submitted_frames_ = true;
 +
 +  DrainPackets();
++  if (copy_state_ && hw_device_ctx_) {
++    auto* dev_ctx = reinterpret_cast<AVHWDeviceContext*>(hw_device_ctx_->data);
++    auto* vk_dev =
++        dev_ctx ? static_cast<AVVulkanDeviceContext*>(dev_ctx->hwctx) : nullptr;
++    const auto* copy_info = VulkanVideoDevice::GetInstance()->GetCopyInfo();
++    if (vk_dev && vk_dev->act_dev && copy_info && copy_info->procs_ready) {
++      for (auto& slot : copy_state_->slots) {
++        if (slot.in_flight) {
++          ReapEncodeCopySlot(vk_dev, copy_info->procs, copy_state_.get(), slot,
++                             /*wait=*/false);
++        }
++      }
++    }
++  }
 +  DrainOutputs();
 +}
 +

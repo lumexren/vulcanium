@@ -24,7 +24,7 @@
 -        use_implicit_modifier_for_wl_buffer_ = true;
 -      }
 +    }
-+    if (!gbm_bo_) {
++    if (!gbm_bo_ && !std::ranges::contains(modifiers, DRM_FORMAT_MOD_LINEAR)) {
 +      std::vector<uint64_t> linear_mod = {DRM_FORMAT_MOD_LINEAR};
 +      gbm_bo_ = gbm_device->CreateBufferWithModifiers(
 +          fourcc_format, size, gbm_flags, linear_mod);
