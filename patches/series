@@ -1,20 +1,21 @@
 # Ordered list of Vulcanium patches applied on top of Chromium 159.0.8154.58.
 # Paths are relative to patches/.
 
-# Branding
-branding/0002-hide-unsafe-webgpu-bad-flag-banner.patch
-
 # Vulkan & ANGLE
 vulkan/0001-angle-dmabuf-graceful-fallback.patch
 vulkan/0002-skia-vk-ozone-general-layout-for-dmabuf.patch
 vulkan/0003-vulkan-image-no-export-on-dmabuf-import.patch
 vulkan/0004-vulkan-ycbcr-dmabuf-import.patch
 vulkan/0005-gpu-disable-rgb-to-yuv-nvidia-vulkan.patch
-vulkan/0006-viz-skia-graphite-wayland-dmabuf.patch
-vulkan/0007-linux-multiplanar-dmabuf-webgl-fix.patch
-vulkan/0008-enable-webgpu-linux-by-default.patch
-vulkan/0009-chrome-gpu-vulkan-video-status.patch
-vulkan/0010-vulcanium-gpu-telemetry.patch
+
+# Skia Graphite & Dawn Vulkan
+graphite/0001-viz-skia-graphite-wayland-dmabuf.patch
+
+# WebGPU & Multi-planar Interop
+webgpu/0001-hide-unsafe-webgpu-bad-flag-banner.patch
+webgpu/0002-linux-multiplanar-dmabuf-webgl-fix.patch
+webgpu/0003-enable-webgpu-linux-by-default.patch
+webgpu/0004-linux-webgpu-video-external-texture-zerocopy.patch
 
 # Wayland / Ozone
 wayland/0001-ozone-wayland-vulkan-enable.patch
@@ -22,10 +23,15 @@ wayland/0002-wayland-gbm-vulkan-modifier-fallback.patch
 wayland/0003-wayland-disable-syncobj-on-vulkan.patch
 wayland/0004-wayland-vulkan-linear-dmabuf-pixmap.patch
 
+# Diagnostics & Telemetry
+diagnostics/0001-chrome-gpu-vulkan-video-status.patch
+diagnostics/0002-vulcanium-gpu-telemetry.patch
+
 # Vulkan Video Decoding
 video-decode/0001-enable-vulkan-video-flag-and-linux-client.patch
 video-decode/0002-ffmpeg-enable-vulkan-hwaccel.patch
-video-decode/0003-vulkan-video-decoder.patch
+video-decode/0003-vulkan-video-device.patch
+video-decode/0004-vulkan-video-decoder.patch
 
 # Vulkan Video Encoding
 video-encode/0001-ffmpeg-enable-vulkan-encode.patch
