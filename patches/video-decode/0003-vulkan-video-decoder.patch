@@ -1762,7 +1762,7 @@
 + private:
 +  bool ConfigureVulkanDecoder(const VideoDecoderConfig& config,
 +                              bool low_delay);
-+  void ReleaseResources();
++  void ReleaseResources(bool preserve_copy_cmds = false);
 +  void ReleaseIdleOutputSlots(size_t keep_slots = 0);
 +  bool DrainDecodedFrames();
 +  void DrainPendingEmits(bool wait_all);
@@ -1821,7 +1821,7 @@
 +#endif  // MEDIA_GPU_VULKAN_VULKAN_VIDEO_DECODER_H_
 --- /dev/null
 +++ b/media/gpu/vulkan/vulkan_video_decoder.cc
-@@ -0,0 +1,2846 @@
+@@ -0,0 +1,2890 @@
 +// Copyright 2026 The Vulcanium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -2455,6 +2455,19 @@
 +    WaitForAngleFenceOnGpuThread(std::move(done_cb));
 +  }
 +
++  bool NeedsFencePollOnGpuThread() const {
++    if (!pending_vk_fences_.empty() ||
++        pending_graphite_fences_.load(std::memory_order_acquire) > 0) {
++      return true;
++    }
++    for (const auto& entry : pending_angle_fences_) {
++      if (!entry.already_signaled && !entry.sync_fd.is_valid()) {
++        return true;
++      }
++    }
++    return false;
++  }
++
 +  void ScheduleFencePollOnGpuThread(bool reset_backoff) {
 +    if (reset_backoff) {
 +      poll_backoff_shift_ = 0;
@@ -2462,8 +2475,7 @@
 +    if (fence_poll_timer_.IsRunning()) {
 +      return;
 +    }
-+    if (!pending_vk_fences_.empty() || !pending_angle_fences_.empty() ||
-+        pending_graphite_fences_.load(std::memory_order_acquire) > 0) {
++    if (NeedsFencePollOnGpuThread()) {
 +      fence_poll_timer_.Start(
 +          FROM_HERE, base::Milliseconds(1 << poll_backoff_shift_),
 +          base::BindOnce(&GpuSlotSync::PollPendingFencesOnGpuThread,
@@ -2578,8 +2590,7 @@
 +      poll_backoff_shift_ = std::min<uint32_t>(poll_backoff_shift_ + 1, 2u);
 +    }
 +
-+    if (!pending_vk_fences_.empty() || !pending_angle_fences_.empty() ||
-+        pending_graphite_fences_.load(std::memory_order_acquire) > 0) {
++    if (NeedsFencePollOnGpuThread()) {
 +      ScheduleFencePollOnGpuThread(/*reset_backoff=*/false);
 +    }
 +
@@ -2626,15 +2637,15 @@
 +  const int64_t pixels =
 +      int64_t{coded_size.width()} * int64_t{coded_size.height()};
 +  if (pixels <= 1920LL * 1088LL) {
-+    return 12;
++    return 16;
 +  }
 +  if (pixels <= 2560LL * 1472LL) {
-+    return 10;
++    return 14;
 +  }
 +  if (pixels <= 4096LL * 2304LL) {
-+    return 8;
++    return 12;
 +  }
-+  return 6;
++  return 8;
 +}
 +
 +struct DecoderVramEstimate {
@@ -3774,9 +3785,12 @@
 +bool VulkanVideoDecoder::ConfigureVulkanDecoder(
 +    const VideoDecoderConfig& config,
 +    bool low_delay) {
-+  ReleaseResources();
++  const bool had_device = (hw_device_ctx_ != nullptr);
++  ReleaseResources(/*preserve_copy_cmds=*/had_device);
 +
-+  hw_device_ctx_ = VulkanVideoDevice::GetInstance()->AcquireDevice();
++  if (!hw_device_ctx_) {
++    hw_device_ctx_ = VulkanVideoDevice::GetInstance()->AcquireDevice();
++  }
 +  if (!hw_device_ctx_) {
 +    ReleaseResources();
 +    return false;
@@ -3850,7 +3864,7 @@
 +  return true;
 +}
 +
-+void VulkanVideoDecoder::ReleaseResources() {
++void VulkanVideoDecoder::ReleaseResources(bool preserve_copy_cmds) {
 +  idle_slot_trim_timer_.Stop();
 +  if (zero_wait_emits_ > 0 || waited_emits_ > 0) {
 +    VLOG(1) << "VulkanVideoDecoder copy stats: zero_wait=" << zero_wait_emits_
@@ -3864,28 +3878,31 @@
 +  codec_context_.reset();
 +  av_packet_free(&reusable_packet_);
 +  av_frame_free(&reusable_hw_frame_);
-+  if (copy_state_) {
-+    if (hw_device_ctx_) {
-+      auto* dev_ctx = reinterpret_cast<AVHWDeviceContext*>(hw_device_ctx_->data);
-+      auto* vk_dev =
-+          dev_ctx ? static_cast<AVVulkanDeviceContext*>(dev_ctx->hwctx)
-+                  : nullptr;
-+      const auto* copy_info = VulkanVideoDevice::GetInstance()->GetCopyInfo();
-+      if (vk_dev && copy_info && copy_info->procs_ready) {
-+        for (auto& cmd : copy_state_->cmds) {
-+          DestroyCopyCmdResources(vk_dev, copy_info->procs, cmd.cmd_pool,
-+                                  cmd.fence);
-+          cmd.cmd_pool = VK_NULL_HANDLE;
-+          cmd.cmd_buf = VK_NULL_HANDLE;
-+          cmd.fence = VK_NULL_HANDLE;
++  if (!preserve_copy_cmds) {
++    if (copy_state_) {
++      if (hw_device_ctx_) {
++        auto* dev_ctx =
++            reinterpret_cast<AVHWDeviceContext*>(hw_device_ctx_->data);
++        auto* vk_dev =
++            dev_ctx ? static_cast<AVVulkanDeviceContext*>(dev_ctx->hwctx)
++                    : nullptr;
++        const auto* copy_info = VulkanVideoDevice::GetInstance()->GetCopyInfo();
++        if (vk_dev && copy_info && copy_info->procs_ready) {
++          for (auto& cmd : copy_state_->cmds) {
++            DestroyCopyCmdResources(vk_dev, copy_info->procs, cmd.cmd_pool,
++                                    cmd.fence);
++            cmd.cmd_pool = VK_NULL_HANDLE;
++            cmd.cmd_buf = VK_NULL_HANDLE;
++            cmd.fence = VK_NULL_HANDLE;
++          }
 +        }
 +      }
++      copy_state_.reset();
 +    }
-+    copy_state_.reset();
-+  }
-+  if (hw_device_ctx_) {
-+    av_buffer_unref(&hw_device_ctx_);
-+    hw_device_ctx_ = nullptr;
++    if (hw_device_ctx_) {
++      av_buffer_unref(&hw_device_ctx_);
++      hw_device_ctx_ = nullptr;
++    }
 +  }
 +  initialized_ = false;
 +  if (has_decoder_slot_) {
@@ -4530,26 +4547,51 @@
 +  const bool sw_is_p010 = (sw_frame->format == AV_PIX_FMT_P010);
 +  const VideoPixelFormat sw_pixel_format =
 +      sw_is_p010 ? PIXEL_FORMAT_P010LE : PIXEL_FORMAT_NV12;
-+  auto video_frame = VideoFrame::CreateFrame(sw_pixel_format, coded_size,
-+                                             visible_rect, natural_size, pts);
-+  if (!video_frame) {
-+    av_frame_free(&sw_frame);
-+    return false;
++  scoped_refptr<VideoFrame> video_frame;
++  if (sw_frame->data[0] && sw_frame->data[1] && sw_frame->linesize[0] > 0 &&
++      sw_frame->linesize[1] > 0) {
++    const size_t y_stride = static_cast<size_t>(sw_frame->linesize[0]);
++    const size_t uv_stride = static_cast<size_t>(sw_frame->linesize[1]);
++    const size_t y_rows = static_cast<size_t>(coded_size.height());
++    const size_t uv_rows = static_cast<size_t>((coded_size.height() + 1) / 2);
++    video_frame = VideoFrame::WrapExternalYuvData(
++        sw_pixel_format, coded_size, visible_rect, natural_size, y_stride,
++        uv_stride,
++        UNSAFE_TODO(base::span<const uint8_t>(sw_frame->data[0],
++                                              y_stride * y_rows)),
++        UNSAFE_TODO(base::span<const uint8_t>(sw_frame->data[1],
++                                              uv_stride * uv_rows)),
++        pts);
++    if (video_frame) {
++      video_frame->AddDestructionObserver(base::BindOnce(
++          [](AVFrame* f) { av_frame_free(&f); }, sw_frame));
++      sw_frame = nullptr;
++    }
 +  }
++  if (!video_frame) {
++    video_frame = VideoFrame::CreateFrame(sw_pixel_format, coded_size,
++                                          visible_rect, natural_size, pts);
++    if (!video_frame) {
++      av_frame_free(&sw_frame);
++      return false;
++    }
 +
-+  // Copy Y and interleaved UV planes from transferred NV12/P010 frame.
-+  const int bpp = sw_is_p010 ? 2 : 1;
-+  for (int plane = 0; plane < 2; ++plane) {
-+    const uint8_t* src = sw_frame->data[plane];
-+    int src_stride = sw_frame->linesize[plane];
-+    uint8_t* dst = video_frame->writable_data(plane);
-+    int dst_stride = video_frame->stride(plane);
-+    int rows = (plane == 0) ? coded_size.height() : (coded_size.height() + 1) / 2;
-+    int expected_row_bytes =
-+        (plane == 0 ? coded_size.width() : ((coded_size.width() + 1) & ~1)) * bpp;
-+    int row_bytes = std::min({expected_row_bytes, src_stride, dst_stride});
-+    for (int y = 0; y < rows; ++y) {
-+      std::memcpy(dst + y * dst_stride, src + y * src_stride, row_bytes);
++    // Copy Y and interleaved UV planes from transferred NV12/P010 frame.
++    const int bpp = sw_is_p010 ? 2 : 1;
++    for (int plane = 0; plane < 2; ++plane) {
++      const uint8_t* src = sw_frame->data[plane];
++      int src_stride = sw_frame->linesize[plane];
++      uint8_t* dst = video_frame->writable_data(plane);
++      int dst_stride = video_frame->stride(plane);
++      int rows =
++          (plane == 0) ? coded_size.height() : (coded_size.height() + 1) / 2;
++      int expected_row_bytes =
++          (plane == 0 ? coded_size.width() : ((coded_size.width() + 1) & ~1)) *
++          bpp;
++      int row_bytes = std::min({expected_row_bytes, src_stride, dst_stride});
++      for (int y = 0; y < rows; ++y) {
++        std::memcpy(dst + y * dst_stride, src + y * src_stride, row_bytes);
++      }
 +    }
 +  }
 +
@@ -4557,7 +4599,9 @@
 +  video_frame->set_hdr_metadata(
 +      ExtractHdrMetadata(hw_frame, config_.hdr_metadata()));
 +  video_frame->metadata().power_efficient = true;
-+  av_frame_free(&sw_frame);
++  if (sw_frame) {
++    av_frame_free(&sw_frame);
++  }
 +  DrainPendingEmits(/*wait_all=*/true);
 +  VulkanVideoDevice::GetInstance()->RecordDecodeFrame(
 +      /*dmabuf_zero_copy=*/false);
