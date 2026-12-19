@@ -1,6 +1,6 @@
 --- a/content/browser/resources/gpu/vulkan_info.ts
 +++ b/content/browser/resources/gpu/vulkan_info.ts
-@@ -4,6 +4,36 @@
+@@ -4,6 +4,34 @@
  
  import {VulkanInfo_Deserialize} from './vulkan_info.mojom-webui.js';
  
@@ -30,14 +30,12 @@
 +  renderClass: string;
 +  codecs: VulkanDashboardCodec[];
 +  items: VulkanDashboardItem[];
-+  telemetryEnabled?: boolean;
-+  telemetryPreviewJson?: string;
 +}
 +
  export class VulkanInfo {
    private vulkanInfo_: Record<string, unknown>;
  
-@@ -86,5 +116,589 @@
+@@ -86,5 +114,540 @@
      return result;
    }
  
@@ -46,7 +44,6 @@
 +          Array<{description: string, value: string|number|boolean}>,
 +      featureStatus?: Record<string, string>,
 +      logMessages?: VulkanVideoLogMessage[],
-+      telemetryEnabled?: boolean,
 +      vulcaniumEnv?: Record<string, unknown>): VulkanDashboardData|null {
 +    const devices =
 +        this.vulkanInfo_['physicalDevices'] as Array<Record<string, unknown>> |
@@ -324,38 +321,10 @@
 +        q => (q.queueFlags & 0x4) !== 0 && (q.queueFlags & 0x1) === 0 &&
 +            (q.queueFlags & 0x2) === 0);
 +    const shTransferIdx = queues.findIndex(q => (q.queueFlags & 0x4) !== 0);
-+    let transferSublabel: string | undefined;
-+    let transferText = 'Unavailable';
-+    let transferClass = 'feature-red';
-+    if (dedTransferIdx >= 0) {
-+      transferSublabel =
-+          `QF ${dedTransferIdx} · ${fmtCount(queues[dedTransferIdx]!.queueCount)}`;
-+      transferText = 'Dedicated';
-+      transferClass = 'feature-green';
-+    } else if (shTransferIdx >= 0) {
-+      transferSublabel =
-+          `QF ${shTransferIdx} · ${fmtCount(queues[shTransferIdx]!.queueCount)}`;
-+      transferText = 'Shared';
-+      transferClass = 'feature-yellow';
-+    }
 +
 +    const dedComputeIdx = queues.findIndex(
 +        q => (q.queueFlags & 0x2) !== 0 && (q.queueFlags & 0x1) === 0);
 +    const shComputeIdx = queues.findIndex(q => (q.queueFlags & 0x2) !== 0);
-+    let computeSublabel: string | undefined;
-+    let computeText = 'Unavailable';
-+    let computeClass = 'feature-gray';
-+    if (dedComputeIdx >= 0) {
-+      computeSublabel =
-+          `QF ${dedComputeIdx} · ${fmtCount(queues[dedComputeIdx]!.queueCount)}`;
-+      computeText = 'Dedicated';
-+      computeClass = 'feature-green';
-+    } else if (shComputeIdx >= 0) {
-+      computeSublabel =
-+          `QF ${shComputeIdx} · ${fmtCount(queues[shComputeIdx]!.queueCount)}`;
-+      computeText = 'Shared';
-+      computeClass = 'feature-yellow';
-+    }
 +
 +    const graphiteStatus = featureStatus?.['skia_graphite'] ?? '';
 +    const vulkanStatus = featureStatus?.['vulkan'] ?? '';
@@ -379,103 +348,133 @@
 +    const hasDmabufMod = 'VK_EXT_image_drm_format_modifier' in exts;
 +    const hasMemBudget = 'VK_EXT_memory_budget' in exts;
 +
++    const videoQfParts: string[] = [];
++    const decIdx = queues.findIndex(q => (q.queueFlags & 0x20) !== 0);
++    const encIdx = queues.findIndex(q => (q.queueFlags & 0x40) !== 0);
++    if (decIdx >= 0) {
++      videoQfParts.push(`Decode QF ${decIdx}`);
++    }
++    if (encIdx >= 0) {
++      videoQfParts.push(`Encode QF ${encIdx}`);
++    }
++    const videoValue = decQfs.length > 0 && encQfs.length > 0 ?
++        'Available' :
++        (decQfs.length > 0 ? 'Decode Only' : 'Unavailable');
++    const videoClass = decQfs.length > 0 && encQfs.length > 0 ?
++        'feature-green' :
++        (decQfs.length > 0 ? 'feature-yellow' : 'feature-red');
++
++    const tcParts: string[] = [];
++    const tIdx = dedTransferIdx >= 0 ? dedTransferIdx : shTransferIdx;
++    const cIdx = dedComputeIdx >= 0 ? dedComputeIdx : shComputeIdx;
++    if (tIdx >= 0) {
++      tcParts.push(`Transfer QF ${tIdx}`);
++    }
++    if (cIdx >= 0) {
++      tcParts.push(`Compute QF ${cIdx}`);
++    }
++    const tcValue = dedTransferIdx >= 0 ?
++        'Dedicated' :
++        (shTransferIdx >= 0 || shComputeIdx >= 0 ? 'Shared' : 'Unavailable');
++    const tcClass = dedTransferIdx >= 0 ?
++        'feature-green' :
++        (shTransferIdx >= 0 || shComputeIdx >= 0 ? 'feature-yellow' :
++                                                  'feature-red');
++
++    const nv12N = Number(nv12ModCount || 0);
++    const p010N = Number(p010ModCount || 0);
++    const nv12Tiled = nv12N > 0 && Boolean(firstNv12) && firstNv12 !== '0x0';
++    const p010Tiled = p010N > 0 && Boolean(firstP010) && firstP010 !== '0x0';
++    let modSublabel: string | undefined;
++    let modValue = hasDmabufMod ? 'Supported' : 'Unavailable';
++    let modClass = hasDmabufMod ? 'feature-green' : 'feature-red';
++    if (nv12ModCount || p010ModCount) {
++      const fmts: string[] = [];
++      if (nv12N > 0) {
++        fmts.push('NV12');
++      }
++      if (p010N > 0) {
++        fmts.push('P010');
++      }
++      const maxN = Math.max(nv12N, p010N);
++      if (fmts.length > 0) {
++        modSublabel = `${fmts.join(' + ')} · ${maxN} ${
++            maxN === 1 ? 'mod' : 'mods'}`;
++      }
++      if (nv12Tiled || p010Tiled) {
++        modValue = 'Tiled';
++        modClass = 'feature-green';
++      } else if (maxN > 0) {
++        modValue = 'Linear';
++        modClass = 'feature-yellow';
++      } else {
++        modValue = 'None';
++        modClass = 'feature-red';
++      }
++    }
++
++    const zcParts: string[] = [];
++    if (hasSyncFd) {
++      zcParts.push('Sync FD');
++    }
++    if (hasYcbcr) {
++      zcParts.push('YCbCr Sampler');
++    }
++    const zcValue = hasSyncFd && hasYcbcr ?
++        'Supported' :
++        ((hasSyncFd || hasYcbcr) ? 'Partial' : 'Unavailable');
++    const zcClass = hasSyncFd && hasYcbcr ?
++        'feature-green' :
++        ((hasSyncFd || hasYcbcr) ? 'feature-yellow' : 'feature-red');
++
 +    const items: VulkanDashboardItem[] = [
 +      {
-+        label: 'Video Decode Queue',
-+        sublabel: decQfs.join(', ') || undefined,
-+        value: decQfs.length > 0 ? 'Available' : 'Unavailable',
-+        cssClass: decQfs.length > 0 ? 'feature-green' : 'feature-red',
++        label: 'Video Queues',
++        sublabel: videoQfParts.join(' · ') || undefined,
++        value: videoValue,
++        cssClass: videoClass,
 +      },
 +      {
-+        label: 'Video Encode Queue',
-+        sublabel: encQfs.join(', ') || undefined,
-+        value: encQfs.length > 0 ? 'Available' : 'Unavailable',
-+        cssClass: encQfs.length > 0 ? 'feature-green' : 'feature-gray',
++        label: 'Transfer & Compute',
++        sublabel: tcParts.join(' · ') || undefined,
++        value: tcValue,
++        cssClass: tcClass,
 +      },
 +      {
-+        label: 'Transfer Queue',
-+        sublabel: transferSublabel,
-+        value: transferText,
-+        cssClass: transferClass,
++        label: 'DMA-BUF & Modifiers',
++        sublabel: modSublabel,
++        value: modValue,
++        cssClass: modClass,
 +      },
 +      {
-+        label: 'Compute Queue',
-+        sublabel: computeSublabel,
-+        value: computeText,
-+        cssClass: computeClass,
++        label: 'Zero-Copy Extensions',
++        sublabel: zcParts.join(' · ') || undefined,
++        value: zcValue,
++        cssClass: zcClass,
 +      },
 +      {
-+        label: 'DMA-BUF Modifiers',
-+        value: hasDmabufMod ? 'Supported' : 'Unavailable',
-+        cssClass: hasDmabufMod ? 'feature-green' : 'feature-red',
++        label: 'RGB->YUV Shaders',
++        sublabel: computeProcsReady ?
++            (telemetryLine.includes('pipeline_cache=disk') ?
++                 'NV12 + P010 + Scale · Disk Cache' :
++                 'NV12 + P010 + Scale') :
++            undefined,
++        value: computeProcsReady ?
++            'Ready' :
++            (dedComputeIdx >= 0 || shComputeIdx >= 0 ? 'Available' :
++                                                       'CPU fallback'),
++        cssClass: computeProcsReady || dedComputeIdx >= 0 ||
++                shComputeIdx >= 0 ?
++            'feature-green' :
++            'feature-yellow',
++      },
++      {
++        label: 'VRAM Memory Budget',
++        sublabel: vramTotalMib || undefined,
++        value: hasMemBudget ? 'Available' : 'Unavailable',
++        cssClass: hasMemBudget ? 'feature-green' : 'feature-yellow',
 +      },
 +    ];
-+    if (nv12ModCount) {
-+      const n = Number(nv12ModCount);
-+      let sublabel: string | undefined;
-+      let val = 'None';
-+      let cls = 'feature-red';
-+      if (n > 0 && firstNv12 && firstNv12 !== '0x0') {
-+        sublabel = `${n} ${n === 1 ? 'modifier' : 'modifiers'}`;
-+        val = 'Tiled';
-+        cls = 'feature-green';
-+      } else if (n > 0) {
-+        sublabel = `${n} ${n === 1 ? 'modifier' : 'modifiers'}`;
-+        val = 'Linear';
-+        cls = 'feature-yellow';
-+      }
-+      items.push({label: 'NV12 Modifiers', sublabel, value: val, cssClass: cls});
-+    }
-+    if (p010ModCount) {
-+      const n = Number(p010ModCount);
-+      let sublabel: string | undefined;
-+      let val = 'None';
-+      let cls = 'feature-yellow';
-+      if (n > 0 && firstP010 && firstP010 !== '0x0') {
-+        sublabel = `${n} ${n === 1 ? 'modifier' : 'modifiers'}`;
-+        val = 'Tiled';
-+        cls = 'feature-green';
-+      } else if (n > 0) {
-+        sublabel = `${n} ${n === 1 ? 'modifier' : 'modifiers'}`;
-+        val = 'Linear';
-+        cls = 'feature-yellow';
-+      }
-+      items.push({label: 'P010 Modifiers', sublabel, value: val, cssClass: cls});
-+    }
-+    items.push(
-+        {
-+          label: 'External Sync FD',
-+          value: hasSyncFd ? 'Supported' : 'Unavailable',
-+          cssClass: hasSyncFd ? 'feature-green' : 'feature-yellow',
-+        },
-+        {
-+          label: 'YCbCr Sampler',
-+          value: hasYcbcr ? 'Supported' : 'Unavailable',
-+          cssClass: hasYcbcr ? 'feature-green' : 'feature-red',
-+        },
-+        {
-+          label: 'RGB->YUV Shaders',
-+          sublabel: computeProcsReady ?
-+              (telemetryLine.includes('pipeline_cache=disk') ?
-+                   'NV12 + P010 + YUV/RGB Scale · Disk Cache' :
-+                   'NV12 + P010 + YUV/RGB Scale') :
-+              undefined,
-+          value: computeProcsReady ?
-+              'Ready' :
-+              (dedComputeIdx >= 0 || shComputeIdx >= 0 ? 'Available' :
-+                                                         'CPU fallback'),
-+          cssClass: computeProcsReady || dedComputeIdx >= 0 ||
-+                  shComputeIdx >= 0 ?
-+              'feature-green' :
-+              'feature-yellow',
-+        },
-+        {
-+          label: 'VRAM Memory Budget',
-+          sublabel: vramTotalMib || undefined,
-+          value: hasMemBudget ? 'Available' : 'Unavailable',
-+          cssClass: hasMemBudget ? 'feature-green' : 'feature-yellow',
-+        },
-+    );
 +
 +    if (telemetryLine) {
 +      const decActive = /decoders=(\d+)/.exec(telemetryLine)?.[1] ?? '0';
@@ -565,54 +564,6 @@
 +      });
 +    }
 +
-+    const telemetryOn = telemetryEnabled ?? true;
-+    items.push({
-+      label: 'Vulkan Telemetry',
-+      sublabel: 'Anonymous GPU/Vulkan · chrome://flags/#vulcanium-telemetry',
-+      value: telemetryOn ? 'Enabled' : 'Disabled',
-+      cssClass: telemetryOn ? 'feature-green' : 'feature-yellow',
-+    });
-+
-+    const decList = codecs.filter(c => c.decodeBadge).map(c => c.codec);
-+    const encList = codecs.filter(c => c.encodeBadge).map(c => c.codec);
-+    const nv12Item = items.find(i => i.label === 'NV12 Modifiers');
-+    const p010Item = items.find(i => i.label === 'P010 Modifiers');
-+    const webgpuVal = featureStatus?.['webgpu'] ?? '';
-+    const telemetryPreviewJson = JSON.stringify(
-+        {
-+          schema_version: 2,
-+          distro: (vulcaniumEnv?.['distro'] as string | undefined) || undefined,
-+          kernel: (vulcaniumEnv?.['kernel'] as string | undefined) || undefined,
-+          session_type:
-+              (vulcaniumEnv?.['sessionType'] as string | undefined) || undefined,
-+          compositor:
-+              (vulcaniumEnv?.['compositor'] as string | undefined) || undefined,
-+          gpu_vendor:
-+              (vulcaniumEnv?.['gpuVendor'] as string | undefined) || undefined,
-+          gpu_device:
-+              (vulcaniumEnv?.['gpuDevice'] as string | undefined) || undefined,
-+          gpu_name: deviceName,
-+          driver_vendor:
-+              (vulcaniumEnv?.['driverVendor'] as string | undefined) ||
-+              undefined,
-+          driver_version:
-+              (vulcaniumEnv?.['driverVersion'] as string | undefined) ||
-+              undefined,
-+          vulkan_api: apiVersion,
-+          backend: renderBase || 'OpenGL',
-+          webgpu_status: webgpuVal.startsWith('enabled') ? 'enabled' : 'disabled',
-+          dmabuf_modifiers: hasDmabufMod ? 'supported' : 'unsupported',
-+          nv12_mod: nv12Item?.value ?? 'Unknown',
-+          p010_mod: p010Item?.value ?? 'Unknown',
-+          decode_10bit: Object.values(decCaps).some(c => c.supported && c.has10Bit),
-+          encode_10bit: Object.values(encCaps).some(c => c.supported && c.has10Bit),
-+          wayland_explicit_sync: syncStatusText ?? 'unknown',
-+          wayland_hdr: hdrReadyState ? 'supported' : (envHdr || 'unknown'),
-+          codecs_decode: decList.join(','),
-+          codecs_encode: encList.join(','),
-+        },
-+        null, 2);
-+
 +    return {
 +      device: deviceName,
 +      vulkanVersion: apiVersion,
@@ -621,8 +572,6 @@
 +      renderClass,
 +      codecs,
 +      items,
-+      telemetryEnabled: telemetryOn,
-+      telemetryPreviewJson,
 +    };
 +  }
    toString(): string {
@@ -666,7 +615,7 @@
  
    static override get template() {
      return getTemplate();
-@@ -532,10 +537,34 @@
+@@ -532,10 +537,32 @@
      if (gpuInfo) {
        // Not using jstemplate here for blocklist status because we construct
        // href from data, which jstemplate can't seem to do.
@@ -683,8 +632,6 @@
 +              gpuInfo.videoAcceleratorsInfo,
 +              gpuInfo.featureStatus?.featureStatus,
 +              browserBridge.logMessages,
-+              Boolean((gpuInfo as unknown as Record<string, unknown>)
-+                          ['vulcaniumTelemetryEnabled']),
 +              (gpuInfo as unknown as Record<string, unknown>)
 +                  ['vulcaniumEnv'] as Record<string, unknown>|undefined) :
 +          null;
@@ -702,7 +649,7 @@
        } else {
          sections.featureStatus.list.textContent = '';
          sections.problems.list.hidden = true;
-@@ -580,12 +609,12 @@
+@@ -580,12 +607,12 @@
        // <if expr="enable_vulkan">
        this.setTable_(
            sections.vulkanInfo,
@@ -718,7 +665,7 @@
        // </if>
        this.setTable_(sections.devicePerfInfo, gpuInfo.devicePerfInfo);
      } else {
-@@ -599,6 +628,9 @@
+@@ -599,6 +626,9 @@
      // Log messages
      sections.logMessages.list.textContent = '';
      browserBridge.logMessages.forEach(messageObj => {
@@ -728,7 +675,7 @@
        sections.logMessages.list.appendChild(
            createElem('li', `${messageObj.header}: ${messageObj.message}`));
      });
-@@ -641,7 +673,8 @@
+@@ -641,7 +671,8 @@
  
    private appendFeatureInfo_(
        featureInfo: FeatureStatus, featureStatusList: HTMLElement,
@@ -738,7 +685,7 @@
      // Feature map
      const featureLabelMap: Record<string, string> = {
        '2d_canvas': 'Canvas',
-@@ -699,24 +732,33 @@
+@@ -699,24 +730,37 @@
        'enabled_force_on': {'label': 'Force enabled', 'class': 'feature-green'},
      };
  
@@ -746,6 +693,10 @@
 +    // feature status card(s)
      featureStatusList.textContent = '';
 +    const featuresCard = createElem('div', {className: 'vk-card'});
++    if (vulkanDashboard) {
++      featuresCard.appendChild(createElem(
++          'div', {className: 'vk-card-title', textContent: 'Graphics Features'}));
++    }
 +
      for (const featureName in featureInfo.featureStatus) {
        const featureStatus = featureInfo.featureStatus[featureName]!;
@@ -778,7 +729,7 @@
          createElem(
              'span',
              statusInfo ? {
-@@ -731,6 +773,91 @@
+@@ -731,6 +775,76 @@
        ]));
      }
  
@@ -842,21 +793,6 @@
 +          createElem('span', {textContent: item.value, className: item.cssClass}),
 +        ]));
 +      }
-+      if (vulkanDashboard.telemetryPreviewJson) {
-+        const details = createElem('details', {className: 'vk-telemetry-details'});
-+        details.appendChild(createElem(
-+            'summary',
-+            {textContent: 'Inspect Anonymous Telemetry JSON'}));
-+        const pre = createElem('pre', {className: 'vk-telemetry-pre'});
-+        const previewJson = vulkanDashboard.telemetryPreviewJson;
-+        details.addEventListener('toggle', () => {
-+          if ((details as HTMLDetailsElement).open && !pre.textContent) {
-+            pre.textContent = previewJson;
-+          }
-+        });
-+        details.appendChild(pre);
-+        vkCard.appendChild(details);
-+      }
 +
 +      const cards = createElem('div', {className: 'vk-cards'});
 +      cards.appendChild(featuresCard);
@@ -872,7 +808,7 @@
          problems, featureInfo.problems,
 --- a/content/browser/resources/gpu/info_view.html
 +++ b/content/browser/resources/gpu/info_view.html
-@@ -102,6 +102,122 @@
+@@ -102,6 +102,105 @@
      width: 75%;
    }
  
@@ -973,23 +909,6 @@
 +  .vk-badge-muted {
 +    background: rgba(128, 128, 128, 0.08);
 +    opacity: 0.5;
-+  }
-+  .vk-telemetry-details {
-+    margin-top: 8px;
-+    font-size: 11.5px;
-+    opacity: 0.85;
-+  }
-+  .vk-telemetry-details summary {
-+    cursor: pointer;
-+    user-select: none;
-+  }
-+  .vk-telemetry-pre {
-+    margin: 6px 0 0;
-+    padding: 8px;
-+    border-radius: 4px;
-+    background: rgba(128, 128, 128, 0.08);
-+    font-size: 11px;
-+    overflow-x: auto;
 +  }
 +
    /*

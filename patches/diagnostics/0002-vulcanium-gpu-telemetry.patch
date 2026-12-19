@@ -265,7 +265,7 @@
  
  #if BUILDFLAG(IS_WIN)
  #include "services/webnn/webnn_switches.h"
-@@ -295,9 +321,453 @@
+@@ -295,9 +321,460 @@
        /*auto_expire=*/false, /*should_animate=*/false);
  }
  
@@ -316,9 +316,8 @@
 +            }
 +            const std::u16string msg =
 +                u"Vulcanium sends anonymous GPU, driver, and Vulkan capability "
-+                u"telemetry (no personal data). Disable at "
-+                u"chrome://flags/#vulcanium-telemetry or inspect payload at "
-+                u"chrome://gpu.";
++                u"telemetry (no personal data). Manage anytime at "
++                u"chrome://settings/help.";
 +#if !BUILDFLAG(IS_ANDROID)
 +            auto* manager =
 +                infobars::BrowserInfoBarManager::From(g_browser_process);
@@ -585,14 +584,21 @@
 +    return;
 +  }
 +
++  const base::FilePath disabled_path =
++      GetVulcaniumDir("XDG_CONFIG_HOME", ".config")
++          .Append("telemetry_disabled");
 +  const uint32_t active_vendor_id = active.vendor_id;
 +  base::ThreadPool::PostTaskAndReplyWithResult(
 +      FROM_HERE, {base::MayBlock(), base::TaskPriority::BEST_EFFORT},
 +      base::BindOnce(
 +          [](base::DictValue payload_arg,
 +             base::FilePath last_sent_arg,
++             base::FilePath disabled_arg,
 +             std::string dedup_key_arg,
 +             uint32_t vendor_id_arg) -> std::optional<std::string> {
++            if (base::PathExists(disabled_arg)) {
++              return std::nullopt;
++            }
 +            std::string last_sent;
 +            if (base::ReadFileToString(last_sent_arg, &last_sent)) {
 +              base::TrimWhitespaceASCII(last_sent, base::TRIM_ALL, &last_sent);
@@ -613,7 +619,8 @@
 +                                                             vendor_id_arg));
 +            return base::WriteJson(payload_arg);
 +          },
-+          std::move(payload), last_sent_path, dedup_key, active_vendor_id),
++          std::move(payload), last_sent_path, disabled_path, dedup_key,
++          active_vendor_id),
 +      base::BindOnce(
 +          [](GURL endpoint_arg,
 +             base::FilePath cache_dir_arg,
@@ -762,3 +769,229 @@
    if (!GpuDataManagerImpl::GetInstance()->IsGpuProcessUsingHardwareGpu()) {
      const gpu::GPUInfo gpu_info_for_hardware_gpu =
          GpuDataManagerImpl::GetInstance()->GetGPUInfoForHardwareGpu();
+--- a/chrome/browser/ui/webui/settings/about_handler.h
++++ b/chrome/browser/ui/webui/settings/about_handler.h
+@@ -78,4 +78,10 @@
+   // Opens the help page. |args| must be empty.
+   void HandleOpenHelpPage(const base::ListValue& args);
+ 
++#if BUILDFLAG(IS_LINUX)
++  void HandleGetVulcaniumTelemetryEnabled(const base::ListValue& args);
++  void OnGotVulcaniumTelemetryEnabled(std::string callback_id, bool enabled);
++  void HandleSetVulcaniumTelemetryEnabled(const base::ListValue& args);
++#endif
++
+ #if BUILDFLAG(IS_CHROMEOS)
+--- a/chrome/browser/ui/webui/settings/about_handler.cc
++++ b/chrome/browser/ui/webui/settings/about_handler.cc
+@@ -8,5 +8,6 @@
+ #include <stddef.h>
+ 
++#include <cstdlib>
+ #include <limits>
+ #include <string>
+ #include <string_view>
+@@ -47,6 +48,7 @@
+ #include "content/public/browser/web_contents.h"
+ #include "content/public/browser/web_ui.h"
+ #include "content/public/browser/web_ui_data_source.h"
++#include "gpu/config/gpu_finch_features.h"
+ #include "ui/base/l10n/l10n_util.h"
+ #include "v8/include/v8-version-string.h"
+ 
+@@ -314,4 +316,14 @@
+   web_ui()->RegisterMessageCallback(
+       "openHelpPage", base::BindRepeating(&AboutHandler::HandleOpenHelpPage,
+                                           base::Unretained(this)));
++#if BUILDFLAG(IS_LINUX)
++  web_ui()->RegisterMessageCallback(
++      "getVulcaniumTelemetryEnabled",
++      base::BindRepeating(&AboutHandler::HandleGetVulcaniumTelemetryEnabled,
++                          base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "setVulcaniumTelemetryEnabled",
++      base::BindRepeating(&AboutHandler::HandleSetVulcaniumTelemetryEnabled,
++                          base::Unretained(this)));
++#endif
+ #if BUILDFLAG(IS_CHROMEOS)
+@@ -983,4 +995,60 @@
+ }
+ #endif  // BUILDFLAG(IS_CHROMEOS)
+ 
++#if BUILDFLAG(IS_LINUX)
++namespace {
++base::FilePath GetVulcaniumConfigDir() {
++  if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg && *xdg) {
++    return base::FilePath(xdg).Append("vulcanium");
++  }
++  if (const char* home = std::getenv("HOME"); home && *home) {
++    return base::FilePath(home).Append(".config").Append("vulcanium");
++  }
++  return base::FilePath("/tmp").Append("vulcanium");
++}
++}  // namespace
++
++void AboutHandler::HandleGetVulcaniumTelemetryEnabled(
++    const base::ListValue& args) {
++  AllowJavascript();
++  const std::string& callback_id = args[0].GetString();
++  if (!base::FeatureList::IsEnabled(features::kVulcaniumTelemetry)) {
++    ResolveJavascriptCallback(base::Value(callback_id), base::Value(false));
++    return;
++  }
++  const base::FilePath disabled_path =
++      GetVulcaniumConfigDir().Append("telemetry_disabled");
++  base::ThreadPool::PostTaskAndReplyWithResult(
++      FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
++      base::BindOnce([](base::FilePath path) { return !base::PathExists(path); },
++                     disabled_path),
++      base::BindOnce(&AboutHandler::OnGotVulcaniumTelemetryEnabled,
++                     weak_factory_.GetWeakPtr(), callback_id));
++}
++
++void AboutHandler::OnGotVulcaniumTelemetryEnabled(std::string callback_id,
++                                                   bool enabled) {
++  ResolveJavascriptCallback(base::Value(callback_id), base::Value(enabled));
++}
++
++void AboutHandler::HandleSetVulcaniumTelemetryEnabled(
++    const base::ListValue& args) {
++  const bool enabled = args[0].GetBool();
++  const base::FilePath config_dir = GetVulcaniumConfigDir();
++  const base::FilePath disabled_path = config_dir.Append("telemetry_disabled");
++  base::ThreadPool::PostTask(
++      FROM_HERE, {base::MayBlock(), base::TaskPriority::BEST_EFFORT},
++      base::BindOnce(
++          [](base::FilePath dir, base::FilePath path, bool enable) {
++            if (enable) {
++              base::DeleteFile(path);
++            } else {
++              base::CreateDirectory(dir);
++              base::WriteFile(path, "1\n");
++            }
++          },
++          config_dir, disabled_path, enabled));
++}
++#endif  // BUILDFLAG(IS_LINUX)
++
+ }  // namespace settings
+--- a/chrome/browser/resources/settings/about_page/about_page_browser_proxy.ts
++++ b/chrome/browser/resources/settings/about_page/about_page_browser_proxy.ts
+@@ -7,5 +7,9 @@
+  * the browser.
+  */
+ 
++// <if expr="is_linux">
++import {sendWithPromise} from 'chrome://resources/js/cr.js';
++// </if>
++
+ /**
+  * Enumeration of all possible update statuses. The string literals must match
+@@ -58,4 +62,9 @@
+   /** Opens the help page. */
+   openHelpPage(): void;
+ 
++  // <if expr="is_linux">
++  getVulcaniumTelemetryEnabled(): Promise<boolean>;
++  setVulcaniumTelemetryEnabled(enabled: boolean): void;
++  // </if>
++
+   // <if expr="_google_chrome">
+@@ -94,5 +103,15 @@
+   openHelpPage() {
+     chrome.send('openHelpPage');
+   }
++
++  // <if expr="is_linux">
++  getVulcaniumTelemetryEnabled() {
++    return sendWithPromise<boolean>('getVulcaniumTelemetryEnabled');
++  }
++
++  setVulcaniumTelemetryEnabled(enabled: boolean) {
++    chrome.send('setVulcaniumTelemetryEnabled', [enabled]);
++  }
++  // </if>
+ 
+   // <if expr="_google_chrome">
+--- a/chrome/browser/resources/settings/about_page/about_page.ts
++++ b/chrome/browser/resources/settings/about_page/about_page.ts
+@@ -16,5 +16,8 @@
+ import 'chrome://resources/cr_elements/cr_icon/cr_icon.js';
+ import 'chrome://resources/cr_elements/cr_link_row/cr_link_row.js';
+ import 'chrome://resources/cr_elements/icons.html.js';
++// <if expr="is_linux">
++import 'chrome://resources/cr_elements/cr_toggle/cr_toggle.js';
++// </if>
+ 
+ import {PrefServiceObserverMixinLit} from '/shared/settings/prefs2/pref_service_observer_mixin_lit.js';
+@@ -95,6 +98,10 @@
+       // <if expr="_google_chrome">
+       feedbackAllowedPref_: {type: Object},
+       // </if>
++
++      // <if expr="is_linux">
++      vulcaniumTelemetryEnabled_: {type: Boolean},
++      // </if>
+     };
+   }
+ 
+@@ -132,6 +139,10 @@
+       chrome.settingsPrivate.PrefObject<boolean>|undefined;
+   // </if>
+ 
++  // <if expr="is_linux">
++  protected accessor vulcaniumTelemetryEnabled_: boolean = true;
++  // </if>
++
+   private aboutBrowserProxy_: AboutPageBrowserProxy =
+       AboutPageBrowserProxyImpl.getInstance();
+ 
+@@ -148,5 +159,11 @@
+     // <if expr="_google_chrome">
+     this.mirrorPref('feedback_allowed', 'feedbackAllowedPref_');
+     // </if>
++
++    // <if expr="is_linux">
++    this.aboutBrowserProxy_.getVulcaniumTelemetryEnabled().then(enabled => {
++      this.vulcaniumTelemetryEnabled_ = enabled;
++    });
++    // </if>
+   }
+ 
+@@ -349,4 +366,11 @@
+   }
+   // </if>
+ 
++  // <if expr="is_linux">
++  protected onVulcaniumTelemetryChange_(e: CustomEvent<boolean>) {
++    this.vulcaniumTelemetryEnabled_ = e.detail;
++    this.aboutBrowserProxy_.setVulcaniumTelemetryEnabled(e.detail);
++  }
++  // </if>
++
+   // <if expr="not is_chromeos">
+--- a/chrome/browser/resources/settings/about_page/about_page.html.ts
++++ b/chrome/browser/resources/settings/about_page/about_page.html.ts
+@@ -90,4 +90,22 @@
++<if expr="is_linux">
++  <div class="cr-row two-line hr" id="vulcaniumTelemetryRow">
++    <div class="flex cr-padded-text">
++      <div>Vulcanium Telemetry</div>
++      <div class="secondary">
++        Send anonymous GPU, driver, and Vulkan info once per update.
++        <a href="https://vulcanium.lumexren.workers.dev" target="_blank">
++          Hardware Compatibility
++        </a>
++      </div>
++    </div>
++    <cr-toggle id="vulcaniumTelemetryToggle"
++        aria-label="Vulcanium Telemetry"
++        ?checked="${this.vulcaniumTelemetryEnabled_}"
++        @change="${this.onVulcaniumTelemetryChange_}">
++    </cr-toggle>
++  </div>
++</if>
+ <if expr="_google_chrome">
+   <cr-link-row class="hr" id="reportIssue" @click="${this.onReportIssueClick_}"
+       ?hidden="${!this.feedbackAllowedPref_?.value}"
+       label="$i18n{aboutReportAnIssue}" external>
