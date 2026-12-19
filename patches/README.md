@@ -30,4 +30,5 @@ All `.patch` files are applied in the order listed in `patches/series` against C
 
 ### 7. `video-encode/`
 - FFmpeg Vulkan encode config with dynamic rate/framerate control (`0001`).
-- `VulkanVideoEncodeAccelerator` (`0002`): async 4-slot DMA-BUF copy/compute ring (`CopyDmabufToVkFrame`, `ScaleYuvDmabufToVkFrame`, `ConvertRgbDmabufToVkFrame`), `Mailbox` + DMA-BUF inode import caching, `shm_mapping_cache_`, pipeline preservation across resizes, HDR metadata, and CPU fallback.
+- Precompiled GLSL 450 SPIR-V compute shaders (`vulkan_video_encode_shaders.h`, `0002`): RGBA/RGB→NV12/P010 and YUV bilinear scaling shaders.
+- `VulkanVideoEncodeAccelerator` (`0003`): async 4-slot DMA-BUF copy/compute ring (`CopyDmabufToVkFrame`, `ScaleYuvDmabufToVkFrame`, `ConvertRgbDmabufToVkFrame`), shared `EnsureComputePipelineImpl` / `GetOrCreateDstViews` helpers, `Mailbox` + DMA-BUF inode import caching, `shm_mapping_cache_`, pipeline preservation across resizes, HDR metadata, and CPU fallback.
