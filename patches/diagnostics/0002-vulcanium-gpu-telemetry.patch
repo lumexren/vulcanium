@@ -1,20 +1,207 @@
 --- a/gpu/config/gpu_finch_features.h
 +++ b/gpu/config/gpu_finch_features.h
-@@ -71,6 +71,7 @@
+@@ -10,5 +10,7 @@
+ #define GPU_CONFIG_GPU_FINCH_FEATURES_H_
+ 
++#include <cstdint>
++#include <string>
+ #include <type_traits>
+ 
+ #include "base/feature_list.h"
+@@ -71,6 +73,24 @@
  GPU_CONFIG_EXPORT BASE_DECLARE_FEATURE(kSkiaGraphitePrecompilation);
  GPU_CONFIG_EXPORT BASE_DECLARE_FEATURE(kSkiaGraphiteUsePersistentCache);
  GPU_CONFIG_EXPORT bool SkiaGraphiteUsesPersistentCache();
 +GPU_CONFIG_EXPORT BASE_DECLARE_FEATURE(kVulcaniumTelemetry);
++#if BUILDFLAG(IS_LINUX)
++struct GPU_CONFIG_EXPORT VulcaniumLinuxEnv {
++  std::string distro = "unknown";
++  std::string kernel;
++  std::string session_type = "other";
++  std::string compositor = "other";
++  std::string wayland_hdr = "n/a";
++  int nvidia_major = 0;
++};
++GPU_CONFIG_EXPORT const VulcaniumLinuxEnv& GetVulcaniumLinuxEnv();
++GPU_CONFIG_EXPORT std::string DetectVulcaniumWaylandExplicitSync(
++    const VulcaniumLinuxEnv& env,
++    uint32_t vendor_id);
++GPU_CONFIG_EXPORT std::string DetectVulcaniumDriverVendor(
++    uint32_t vendor_id,
++    const std::string& driver_vendor);
++#endif
  
  // Enables switching Graphite from the sort-based draw ordering to the
  // layer-based system.
 --- a/gpu/config/gpu_finch_features.cc
 +++ b/gpu/config/gpu_finch_features.cc
-@@ -445,6 +445,8 @@
+@@ -6,12 +6,19 @@
+ #include "gpu/config/gpu_finch_features.h"
+ 
++#include <cstdlib>
+ #include <string_view>
+ 
+ #include "base/byte_size.h"
+ #include "base/command_line.h"
+ #include "base/feature_list.h"
++#include "base/files/file_path.h"
++#include "base/files/file_util.h"
+ #include "base/logging.h"
+ #include "base/no_destructor.h"
++#include "base/strings/string_util.h"
+ #include "base/synchronization/atomic_flag.h"
+ #include "build/build_config.h"
++#if BUILDFLAG(IS_LINUX)
++#include <sys/utsname.h>
++#endif
+ #include "gpu/config/gpu_feature_info.h"
+@@ -445,6 +452,150 @@
    return base::FeatureList::IsEnabled(kSkiaGraphiteUsePersistentCache);
  }
  
 +BASE_FEATURE(kVulcaniumTelemetry, base::FEATURE_ENABLED_BY_DEFAULT);
++
++#if BUILDFLAG(IS_LINUX)
++const VulcaniumLinuxEnv& GetVulcaniumLinuxEnv() {
++  static const base::NoDestructor<VulcaniumLinuxEnv> kEnv([]() {
++    VulcaniumLinuxEnv env;
++    std::string os_rel;
++    if (base::ReadFileToStringWithMaxSize(base::FilePath("/etc/os-release"),
++                                           &os_rel, 8192)) {
++      size_t pos = 0;
++      while (pos < os_rel.size()) {
++        size_t eol = os_rel.find('\n', pos);
++        if (eol == std::string::npos) {
++          eol = os_rel.size();
++        }
++        std::string_view line(os_rel.data() + pos, eol - pos);
++        if (line.starts_with("ID=")) {
++          std::string_view val = line.substr(3);
++          if (val.size() >= 2 &&
++              ((val.front() == '"' && val.back() == '"') ||
++               (val.front() == '\'' && val.back() == '\''))) {
++            val = val.substr(1, val.size() - 2);
++          }
++          std::string clean;
++          for (char c : val) {
++            char lc = base::ToLowerASCII(c);
++            if ((lc >= 'a' && lc <= 'z') || (lc >= '0' && lc <= '9') ||
++                lc == '_' || lc == '-') {
++              clean.push_back(lc);
++              if (clean.size() >= 32) {
++                break;
++              }
++            }
++          }
++          if (!clean.empty()) {
++            env.distro = std::move(clean);
++          }
++          break;
++        }
++        pos = eol + 1;
++      }
++    }
++    struct utsname u {};
++    if (uname(&u) == 0) {
++      std::string rel(u.release);
++      size_t d1 = rel.find('.');
++      size_t d2 = (d1 == std::string::npos) ? std::string::npos
++                                            : rel.find('.', d1 + 1);
++      env.kernel = (d2 == std::string::npos) ? rel : rel.substr(0, d2);
++    }
++    if (const char* xdg = std::getenv("XDG_SESSION_TYPE"); xdg && *xdg) {
++      std::string s = base::ToLowerASCII(xdg);
++      if (s == "wayland" || s == "x11") {
++        env.session_type = s;
++      }
++    } else if (std::getenv("WAYLAND_DISPLAY")) {
++      env.session_type = "wayland";
++    } else if (std::getenv("DISPLAY")) {
++      env.session_type = "x11";
++    }
++    env.compositor = env.session_type == "x11" ? "x11" : "other";
++    if (env.session_type == "wayland") {
++      if (std::getenv("HYPRLAND_INSTANCE_SIGNATURE")) {
++        env.compositor = "hyprland";
++      } else if (std::getenv("SWAYSOCK")) {
++        env.compositor = "sway";
++      } else if (const char* desk = std::getenv("XDG_CURRENT_DESKTOP");
++                 desk && *desk) {
++        std::string s = base::ToLowerASCII(desk);
++        if (s.find("kde") != std::string::npos ||
++            s.find("plasma") != std::string::npos) {
++          env.compositor = "kwin";
++        } else if (s.find("hyprland") != std::string::npos) {
++          env.compositor = "hyprland";
++        } else if (s.find("gnome") != std::string::npos) {
++          env.compositor = "mutter";
++        } else if (s.find("sway") != std::string::npos) {
++          env.compositor = "sway";
++        } else if (s.find("cosmic") != std::string::npos) {
++          env.compositor = "cosmic";
++        } else if (s.find("niri") != std::string::npos) {
++          env.compositor = "niri";
++        } else if (s.find("xfce") != std::string::npos) {
++          env.compositor = "xfce";
++        }
++      }
++      env.wayland_hdr = (env.compositor == "kwin" ||
++                         env.compositor == "hyprland" ||
++                         env.compositor == "mutter" ||
++                         env.compositor == "cosmic")
++                            ? "supported"
++                            : "unknown";
++    }
++    std::string nv_ver;
++    if (base::ReadFileToString(base::FilePath("/sys/module/nvidia/version"),
++                               &nv_ver)) {
++      for (char c : nv_ver) {
++        if (c < '0' || c > '9') {
++          break;
++        }
++        env.nvidia_major = env.nvidia_major * 10 + (c - '0');
++      }
++    }
++    return env;
++  }());
++  return *kEnv;
++}
++
++std::string DetectVulcaniumWaylandExplicitSync(const VulcaniumLinuxEnv& env,
++                                               uint32_t vendor_id) {
++  if (env.session_type != "wayland") {
++    return "n/a";
++  }
++  const auto* cmd = base::CommandLine::ForCurrentProcess();
++  if (cmd && cmd->HasSwitch("disable-wayland-drm-syncobj")) {
++    return "disabled";
++  }
++  if (cmd && cmd->HasSwitch("enable-wayland-drm-syncobj")) {
++    return "enabled";
++  }
++  if (vendor_id == 0x10de && env.nvidia_major > 0 && env.nvidia_major < 570) {
++    return "disabled";
++  }
++  return "enabled";
++}
++
++std::string DetectVulcaniumDriverVendor(uint32_t vendor_id,
++                                        const std::string& driver_vendor) {
++  if (!driver_vendor.empty()) {
++    return driver_vendor;
++  }
++  if (vendor_id == 0x10de) {
++    return "NVIDIA";
++  }
++  if (vendor_id == 0x1002) {
++    return "AMD";
++  }
++  if (vendor_id == 0x8086) {
++    return "Intel";
++  }
++  return "other";
++}
++#endif  // BUILDFLAG(IS_LINUX)
 +
  // Enables switching Graphite from the sort-based draw ordering to the
  // layer-based system.
@@ -35,7 +222,7 @@
       FEATURE_VALUE_TYPE(features::kForceEnableWebGpuInterop)},
 --- a/chrome/browser/ui/startup/bad_flags_prompt.cc
 +++ b/chrome/browser/ui/startup/bad_flags_prompt.cc
-@@ -5,9 +5,17 @@
+@@ -5,9 +5,12 @@
  #include "chrome/browser/ui/startup/bad_flags_prompt.h"
  
  #include <algorithm>
@@ -45,15 +232,10 @@
  #include <string>
  #include <string_view>
  #include <variant>
-+
-+#include "build/build_config.h"
-+#if BUILDFLAG(IS_LINUX)
-+#include <sys/utsname.h>
-+#endif
  
  #include "base/base_switches.h"
  #include "base/check.h"
-@@ -57,6 +65,29 @@
+@@ -57,6 +60,29 @@
  #include "ui/base/resource/scoped_startup_resource_bundle.h"
  #include "ui/gfx/native_ui_types.h"
  #include "ui/views/views_switches.h"
@@ -83,7 +265,7 @@
  
  #if BUILDFLAG(IS_WIN)
  #include "services/webnn/webnn_switches.h"
-@@ -295,9 +326,618 @@
+@@ -295,9 +321,453 @@
        /*auto_expire=*/false, /*should_animate=*/false);
  }
  
@@ -172,23 +354,6 @@
 +  return "vulcanium";
 +}
 +
-+std::string GetKernelMajorMinor() {
-+  struct utsname u {};
-+  if (uname(&u) != 0) {
-+    return "";
-+  }
-+  std::string rel(u.release);
-+  size_t dot1 = rel.find('.');
-+  if (dot1 == std::string::npos) {
-+    return rel;
-+  }
-+  size_t dot2 = rel.find('.', dot1 + 1);
-+  if (dot2 == std::string::npos) {
-+    return rel;
-+  }
-+  return rel.substr(0, dot2);
-+}
-+
 +std::string CodecFamilyName(gpu::VideoCodecProfile profile) {
 +  const int p = static_cast<int>(profile);
 +  if (p >= static_cast<int>(media::H264PROFILE_MIN) &&
@@ -208,142 +373,6 @@
 +    return "AV1";
 +  }
 +  return "";
-+}
-+
-+std::string DetectDistroId() {
-+  std::string content;
-+  if (!base::ReadFileToStringWithMaxSize(base::FilePath("/etc/os-release"),
-+                                         &content, 8192)) {
-+    return "unknown";
-+  }
-+  size_t pos = 0;
-+  while (pos < content.size()) {
-+    size_t eol = content.find('\n', pos);
-+    if (eol == std::string::npos) {
-+      eol = content.size();
-+    }
-+    std::string_view line(content.data() + pos, eol - pos);
-+    if (line.starts_with("ID=")) {
-+      std::string_view val = line.substr(3);
-+      if (val.size() >= 2 &&
-+          ((val.front() == '"' && val.back() == '"') ||
-+           (val.front() == '\'' && val.back() == '\''))) {
-+        val = val.substr(1, val.size() - 2);
-+      }
-+      std::string out;
-+      for (char c : val) {
-+        char lc = base::ToLowerASCII(c);
-+        if ((lc >= 'a' && lc <= 'z') || (lc >= '0' && lc <= '9') ||
-+            lc == '_' || lc == '-') {
-+          out.push_back(lc);
-+          if (out.size() >= 32) {
-+            break;
-+          }
-+        }
-+      }
-+      return out.empty() ? "unknown" : out;
-+    }
-+    pos = eol + 1;
-+  }
-+  return "unknown";
-+}
-+
-+std::string DetectSessionType() {
-+  if (const char* xdg = std::getenv("XDG_SESSION_TYPE"); xdg && *xdg) {
-+    std::string s = base::ToLowerASCII(xdg);
-+    if (s == "wayland" || s == "x11") {
-+      return s;
-+    }
-+  }
-+  if (const char* wl = std::getenv("WAYLAND_DISPLAY"); wl && *wl) {
-+    return "wayland";
-+  }
-+  if (const char* disp = std::getenv("DISPLAY"); disp && *disp) {
-+    return "x11";
-+  }
-+  return "other";
-+}
-+
-+std::string DetectCompositor(const std::string& session_type) {
-+  if (session_type != "wayland") {
-+    return session_type == "x11" ? "x11" : "other";
-+  }
-+  if (const char* hypr = std::getenv("HYPRLAND_INSTANCE_SIGNATURE");
-+      hypr && *hypr) {
-+    return "hyprland";
-+  }
-+  if (const char* sway = std::getenv("SWAYSOCK"); sway && *sway) {
-+    return "sway";
-+  }
-+  if (const char* desk = std::getenv("XDG_CURRENT_DESKTOP"); desk && *desk) {
-+    std::string s = base::ToLowerASCII(desk);
-+    if (s.find("kde") != std::string::npos ||
-+        s.find("plasma") != std::string::npos) {
-+      return "kwin";
-+    }
-+    if (s.find("hyprland") != std::string::npos) {
-+      return "hyprland";
-+    }
-+    if (s.find("gnome") != std::string::npos) {
-+      return "mutter";
-+    }
-+    if (s.find("sway") != std::string::npos) {
-+      return "sway";
-+    }
-+    if (s.find("cosmic") != std::string::npos) {
-+      return "cosmic";
-+    }
-+    if (s.find("niri") != std::string::npos) {
-+      return "niri";
-+    }
-+    if (s.find("xfce") != std::string::npos) {
-+      return "xfce";
-+    }
-+  }
-+  return "other";
-+}
-+
-+std::string DetectWaylandExplicitSync(const std::string& session_type,
-+                                      uint32_t vendor_id) {
-+  if (session_type != "wayland") {
-+    return "n/a";
-+  }
-+  const auto* cmd = base::CommandLine::ForCurrentProcess();
-+  if (cmd && cmd->HasSwitch("disable-wayland-drm-syncobj")) {
-+    return "disabled";
-+  }
-+  if (cmd && cmd->HasSwitch("enable-wayland-drm-syncobj")) {
-+    return "enabled";
-+  }
-+  if (vendor_id == 0x10de) {
-+    std::string ver;
-+    if (base::ReadFileToString(base::FilePath("/sys/module/nvidia/version"),
-+                               &ver)) {
-+      int major = 0;
-+      for (char c : ver) {
-+        if (c < '0' || c > '9') {
-+          break;
-+        }
-+        major = major * 10 + (c - '0');
-+      }
-+      if (major > 0 && major < 570) {
-+        return "disabled";
-+      }
-+    }
-+  }
-+  return "enabled";
-+}
-+
-+std::string DetectWaylandHdr(const std::string& session_type,
-+                             const std::string& compositor) {
-+  if (session_type != "wayland") {
-+    return "n/a";
-+  }
-+  if (compositor == "kwin" || compositor == "hyprland" ||
-+      compositor == "mutter" || compositor == "cosmic") {
-+    return "supported";
-+  }
-+  return "unknown";
 +}
 +
 +std::string GetOrCreateVulcaniumClientId() {
@@ -509,21 +538,9 @@
 +    }
 +  }
 +
-+  const std::string session_type = DetectSessionType();
-+  const std::string compositor = DetectCompositor(session_type);
-+  const std::string wayland_hdr = DetectWaylandHdr(session_type, compositor);
-+  std::string driver_vendor = active.driver_vendor;
-+  if (driver_vendor.empty()) {
-+    if (active.vendor_id == 0x10de) {
-+      driver_vendor = "NVIDIA";
-+    } else if (active.vendor_id == 0x1002) {
-+      driver_vendor = "AMD";
-+    } else if (active.vendor_id == 0x8086) {
-+      driver_vendor = "Intel";
-+    } else {
-+      driver_vendor = "other";
-+    }
-+  }
++  const std::string driver_vendor =
++      features::DetectVulcaniumDriverVendor(active.vendor_id,
++                                            active.driver_vendor);
 +  const std::string webgpu_status =
 +      gpu_mgr->GetFeatureStatus(gpu::GPU_FEATURE_TYPE_ACCELERATED_WEBGPU) ==
 +              gpu::kGpuFeatureStatusEnabled
@@ -538,9 +555,6 @@
 +  payload.Set("schema_version", 2);
 +  payload.Set("app_version", app_version);
 +  payload.Set("variant", variant);
-+  payload.Set("kernel", GetKernelMajorMinor());
-+  payload.Set("session_type", session_type);
-+  payload.Set("compositor", compositor);
 +  payload.Set("gpu_vendor", gpu_vendor);
 +  payload.Set("gpu_device", gpu_device);
 +  payload.Set("gpu_name", active.device_string);
@@ -548,7 +562,6 @@
 +  payload.Set("driver_version", driver_version);
 +  payload.Set("vulkan_api", vulkan_api);
 +  payload.Set("backend", backend);
-+  payload.Set("wayland_hdr", wayland_hdr);
 +  payload.Set("webgpu_status", webgpu_status);
 +  payload.Set("software_fallback", software_fallback);
 +  payload.Set("decode_10bit", decode_10bit);
@@ -579,7 +592,6 @@
 +          [](base::DictValue payload_arg,
 +             base::FilePath last_sent_arg,
 +             std::string dedup_key_arg,
-+             std::string session_type_arg,
 +             uint32_t vendor_id_arg) -> std::optional<std::string> {
 +            std::string last_sent;
 +            if (base::ReadFileToString(last_sent_arg, &last_sent)) {
@@ -588,15 +600,20 @@
 +                return std::nullopt;
 +              }
 +            }
++            const auto& env = features::GetVulcaniumLinuxEnv();
 +            payload_arg.Set("client_id", GetOrCreateVulcaniumClientId());
-+            payload_arg.Set("distro", DetectDistroId());
++            payload_arg.Set("distro", env.distro);
++            payload_arg.Set("kernel", env.kernel);
++            payload_arg.Set("session_type", env.session_type);
++            payload_arg.Set("compositor", env.compositor);
++            payload_arg.Set("wayland_hdr", env.wayland_hdr);
 +            payload_arg.Set(
 +                "wayland_explicit_sync",
-+                DetectWaylandExplicitSync(session_type_arg, vendor_id_arg));
++                features::DetectVulcaniumWaylandExplicitSync(env,
++                                                             vendor_id_arg));
 +            return base::WriteJson(payload_arg);
 +          },
-+          std::move(payload), last_sent_path, dedup_key, session_type,
-+          active_vendor_id),
++          std::move(payload), last_sent_path, dedup_key, active_vendor_id),
 +      base::BindOnce(
 +          [](GURL endpoint_arg,
 +             base::FilePath cache_dir_arg,
@@ -704,39 +721,7 @@
  #if !BUILDFLAG(IS_ANDROID)
 --- a/content/browser/gpu/gpu_internals_ui.cc
 +++ b/content/browser/gpu/gpu_internals_ui.cc
-@@ -6,13 +6,23 @@
- 
- #include <stddef.h>
- 
-+#include <cstdlib>
- #include <memory>
- #include <string>
-+#include <string_view>
- #include <utility>
-+
-+#include "build/build_config.h"
-+#if BUILDFLAG(IS_LINUX)
-+#include <sys/utsname.h>
-+#endif
- 
- #include "base/base64.h"
- #include "base/command_line.h"
- #include "base/environment.h"
-+#include "base/files/file_path.h"
-+#include "base/files/file_util.h"
-+#include "base/no_destructor.h"
- #include "base/functional/bind.h"
- #include "base/functional/callback_helpers.h"
- #include "base/i18n/time_formatting.h"
-@@ -23,7 +33,6 @@
- #include "base/strings/utf_string_conversions.h"
- #include "base/system/sys_info.h"
- #include "base/values.h"
--#include "build/build_config.h"
- #include "content/browser/gpu/compositor_util.h"
- #include "content/browser/gpu/gpu_data_manager_impl.h"
- #include "content/browser/gpu/gpu_process_host.h"
-@@ -41,6 +50,7 @@
+@@ -41,6 +41,7 @@
  #include "content/public/common/url_constants.h"
  #include "gpu/config/device_perf_info.h"
  #include "gpu/config/gpu_feature_type.h"
@@ -744,7 +729,7 @@
  #include "gpu/config/gpu_info.h"
  #include "gpu/config/gpu_lists_version.h"
  #include "gpu/config/gpu_preferences.h"
-@@ -799,6 +809,162 @@
+@@ -799,6 +800,32 @@
      workarounds.Append(workaround);
    feature_status.Set("workarounds", std::move(workarounds));
    gpu_info_val.Set("featureStatus", std::move(feature_status));
@@ -753,151 +738,21 @@
 +      base::FeatureList::IsEnabled(features::kVulcaniumTelemetry));
 +#if BUILDFLAG(IS_LINUX)
 +  {
-+    struct VulcaniumStaticEnv {
-+      std::string distro = "unknown";
-+      std::string kernel;
-+      std::string session_type = "other";
-+      std::string compositor = "other";
-+      int nv_major = 0;
-+
-+      VulcaniumStaticEnv() {
-+        std::string os_rel;
-+        if (base::ReadFileToStringWithMaxSize(base::FilePath("/etc/os-release"),
-+                                               &os_rel, 8192)) {
-+          size_t pos = 0;
-+          while (pos < os_rel.size()) {
-+            size_t eol = os_rel.find('\n', pos);
-+            if (eol == std::string::npos) {
-+              eol = os_rel.size();
-+            }
-+            std::string_view line(os_rel.data() + pos, eol - pos);
-+            if (line.starts_with("ID=")) {
-+              std::string_view val = line.substr(3);
-+              if (val.size() >= 2 &&
-+                  ((val.front() == '"' && val.back() == '"') ||
-+                   (val.front() == '\'' && val.back() == '\''))) {
-+                val = val.substr(1, val.size() - 2);
-+              }
-+              std::string clean;
-+              for (char c : val) {
-+                char lc = base::ToLowerASCII(c);
-+                if ((lc >= 'a' && lc <= 'z') || (lc >= '0' && lc <= '9') ||
-+                    lc == '_' || lc == '-') {
-+                  clean.push_back(lc);
-+                  if (clean.size() >= 32) {
-+                    break;
-+                  }
-+                }
-+              }
-+              if (!clean.empty()) {
-+                distro = std::move(clean);
-+              }
-+              break;
-+            }
-+            pos = eol + 1;
-+          }
-+        }
-+        struct utsname u {};
-+        if (uname(&u) == 0) {
-+          std::string rel(u.release);
-+          size_t d1 = rel.find('.');
-+          size_t d2 = (d1 == std::string::npos) ? std::string::npos
-+                                                : rel.find('.', d1 + 1);
-+          kernel = (d2 == std::string::npos) ? rel : rel.substr(0, d2);
-+        }
-+        if (const char* xdg = std::getenv("XDG_SESSION_TYPE"); xdg && *xdg) {
-+          std::string s = base::ToLowerASCII(xdg);
-+          if (s == "wayland" || s == "x11") {
-+            session_type = s;
-+          }
-+        } else if (std::getenv("WAYLAND_DISPLAY")) {
-+          session_type = "wayland";
-+        } else if (std::getenv("DISPLAY")) {
-+          session_type = "x11";
-+        }
-+        compositor = session_type == "x11" ? "x11" : "other";
-+        if (session_type == "wayland") {
-+          if (std::getenv("HYPRLAND_INSTANCE_SIGNATURE")) {
-+            compositor = "hyprland";
-+          } else if (std::getenv("SWAYSOCK")) {
-+            compositor = "sway";
-+          } else if (const char* desk = std::getenv("XDG_CURRENT_DESKTOP");
-+                     desk && *desk) {
-+            std::string s = base::ToLowerASCII(desk);
-+            if (s.find("kde") != std::string::npos ||
-+                s.find("plasma") != std::string::npos) {
-+              compositor = "kwin";
-+            } else if (s.find("hyprland") != std::string::npos) {
-+              compositor = "hyprland";
-+            } else if (s.find("gnome") != std::string::npos) {
-+              compositor = "mutter";
-+            } else if (s.find("sway") != std::string::npos) {
-+              compositor = "sway";
-+            } else if (s.find("cosmic") != std::string::npos) {
-+              compositor = "cosmic";
-+            } else if (s.find("niri") != std::string::npos) {
-+              compositor = "niri";
-+            } else if (s.find("xfce") != std::string::npos) {
-+              compositor = "xfce";
-+            }
-+          }
-+        }
-+        std::string nv_ver;
-+        if (base::ReadFileToString(base::FilePath("/sys/module/nvidia/version"),
-+                                   &nv_ver)) {
-+          for (char c : nv_ver) {
-+            if (c < '0' || c > '9') {
-+              break;
-+            }
-+            nv_major = nv_major * 10 + (c - '0');
-+          }
-+        }
-+      }
-+    };
-+    static const base::NoDestructor<VulcaniumStaticEnv> s_env;
++    const auto& env = features::GetVulcaniumLinuxEnv();
 +    const auto& active = gpu_info.active_gpu();
-+    const int nv_major = active.vendor_id == 0x10de ? s_env->nv_major : 0;
-+    std::string explicit_sync = "n/a";
-+    std::string wayland_hdr = "n/a";
-+    if (s_env->session_type == "wayland") {
-+      const auto* cmd = base::CommandLine::ForCurrentProcess();
-+      if (cmd && cmd->HasSwitch("disable-wayland-drm-syncobj")) {
-+        explicit_sync = "disabled";
-+      } else if (cmd && cmd->HasSwitch("enable-wayland-drm-syncobj")) {
-+        explicit_sync = "enabled";
-+      } else if (active.vendor_id == 0x10de && nv_major > 0 && nv_major < 570) {
-+        explicit_sync = "disabled";
-+      } else {
-+        explicit_sync = "enabled";
-+      }
-+      wayland_hdr = (s_env->compositor == "kwin" ||
-+                     s_env->compositor == "hyprland" ||
-+                     s_env->compositor == "mutter" ||
-+                     s_env->compositor == "cosmic")
-+                        ? "supported"
-+                        : "unknown";
-+    }
-+    std::string driver_vendor = active.driver_vendor;
-+    if (driver_vendor.empty()) {
-+      if (active.vendor_id == 0x10de) {
-+        driver_vendor = "NVIDIA";
-+      } else if (active.vendor_id == 0x1002) {
-+        driver_vendor = "AMD";
-+      } else if (active.vendor_id == 0x8086) {
-+        driver_vendor = "Intel";
-+      } else {
-+        driver_vendor = "other";
-+      }
-+    }
 +    base::DictValue venv;
-+    venv.Set("distro", s_env->distro);
-+    venv.Set("kernel", s_env->kernel);
-+    venv.Set("sessionType", s_env->session_type);
-+    venv.Set("compositor", s_env->compositor);
-+    venv.Set("waylandExplicitSync", explicit_sync);
-+    venv.Set("nvidiaMajor", nv_major);
-+    venv.Set("waylandHdr", wayland_hdr);
-+    venv.Set("driverVendor", driver_vendor);
++    venv.Set("distro", env.distro);
++    venv.Set("kernel", env.kernel);
++    venv.Set("sessionType", env.session_type);
++    venv.Set("compositor", env.compositor);
++    venv.Set(
++        "waylandExplicitSync",
++        features::DetectVulcaniumWaylandExplicitSync(env, active.vendor_id));
++    venv.Set("nvidiaMajor", active.vendor_id == 0x10de ? env.nvidia_major : 0);
++    venv.Set("waylandHdr", env.wayland_hdr);
++    venv.Set("driverVendor",
++             features::DetectVulcaniumDriverVendor(active.vendor_id,
++                                                   active.driver_vendor));
 +    venv.Set("driverVersion", active.driver_version);
 +    venv.Set("gpuVendor", base::StringPrintf("0x%04x", active.vendor_id));
 +    venv.Set("gpuDevice", base::StringPrintf("0x%04x", active.device_id));
