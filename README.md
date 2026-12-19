@@ -2,7 +2,7 @@
 
 Chromium with native Wayland Vulkan rendering, Skia Graphite, native WebGPU, and Vulkan Video decoding & encoding.
 
-[Latest Release](https://github.com/lumexren/vulcanium/releases/latest) · [Wiki](https://github.com/lumexren/vulcanium/wiki) · [Patches](patches/README.md) · [Hardware Report](https://github.com/lumexren/vulcanium/issues/new?template=hardware_report.yml) · [License (BSD-3-Clause)](LICENSE)
+[Latest Release](https://github.com/lumexren/vulcanium/releases/latest) · [Hardware Compatibility](https://vulcanium.lumexren.workers.dev) · [Wiki](https://github.com/lumexren/vulcanium/wiki) · [Patches](patches/README.md) · [Hardware Report](https://github.com/lumexren/vulcanium/issues/new?template=hardware_report.yml) · [License (BSD-3-Clause)](LICENSE)
 
 > [!IMPORTANT]
 > I maintain this project solo and build all three browsers locally on my own machine. Because of that, major Chromium version updates follow a monthly cadence and are released as soon as the first matching Ungoogled-Chromium and Helium versions are published. Bug fixes are exempt from this schedule and will be built and released on top of the current version as soon as they are resolved.
@@ -50,7 +50,7 @@ paru -S vulcanium-bin   # or ungoogled-vulcanium-bin / helcanium-bin
 
 Vulcanium sends a small hardware report once per browser or driver update (GPU vendor/device, driver version, Vulkan/codec capabilities, distro, and Wayland compositor) to help track Linux compatibility. A random local install ID (`~/.config/vulcanium/telemetry_id`, resettable by deleting the file) is used only to avoid duplicate rows; no IP addresses, user accounts, URLs, hardware serials, or cookies are collected or stored.
 
-You can inspect the exact JSON payload at `chrome://gpu`, or disable it anytime via `chrome://flags/#vulcanium-telemetry` or `--disable-features=VulcaniumTelemetry`. Receiver source is in [vulcanium-telemetry](https://github.com/lumexren/vulcanium-telemetry).
+You can inspect the exact JSON payload at `chrome://gpu`, or disable it anytime via `chrome://flags/#vulcanium-telemetry` or `--disable-features=VulcaniumTelemetry`. Aggregated results are available on the [Hardware Compatibility](https://vulcanium.lumexren.workers.dev) dashboard, and the receiver source is in [vulcanium-telemetry](https://github.com/lumexren/vulcanium-telemetry).
 
 ## Build
 
