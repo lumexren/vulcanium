@@ -9,9 +9,10 @@ Chromium with native Wayland Vulkan rendering, Skia Graphite, native WebGPU, and
 
 ## Features
 
-- **Native Wayland + Vulkan:** Out-of-process GPU rendering (`GaneshVulkan` + `ANGLE_VULKAN`) with DMA-BUF support and preserved window alpha.
-- **Vulkan Video Decoding & Encoding:** Hardware-accelerated H.264, HEVC/H.265, VP9, and AV1 decoding (`VulkanVideoDecoder`, zero-copy DMA-BUF → `SharedImage`) and H.264/HEVC encoding (`VulkanVideoEncodeAccelerator`) via FFmpeg Vulkan.
-- **Branding & Sensible Defaults:** Vulcanium / Helcanium branding and Wayland PWA window grouping, preconfigured Wayland/Vulkan flags, and automatic neutralization of conflicting VA-API flags.
+- **Native Wayland & Vulkan:** Hardware Vulkan rendering with DMA-BUF zero-copy, Wayland explicit sync, and HDR support.
+- **Vulkan Video:** Hardware H.264, HEVC, VP9, and AV1 decode (8/10-bit) and H.264, HEVC, and AV1 encode.
+- **WebGPU by Default:** Native Linux WebGPU enabled out of the box with zero-copy video import.
+- **Built-in Diagnostics:** Dedicated `chrome://gpu` Vulkan dashboard and preconfigured Wayland/Vulkan defaults.
 
 ## Requirements
 
