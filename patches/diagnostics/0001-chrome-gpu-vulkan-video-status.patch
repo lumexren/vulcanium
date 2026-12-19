@@ -850,7 +850,7 @@
 +        const pre = createElem('pre', {className: 'vk-telemetry-pre'});
 +        const previewJson = vulkanDashboard.telemetryPreviewJson;
 +        details.addEventListener('toggle', () => {
-+          if (details.open && !pre.textContent) {
++          if ((details as HTMLDetailsElement).open && !pre.textContent) {
 +            pre.textContent = previewJson;
 +          }
 +        });
