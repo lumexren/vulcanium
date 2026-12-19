@@ -37,7 +37,7 @@
  export class VulkanInfo {
    private vulkanInfo_: Record<string, unknown>;
  
-@@ -86,6 +114,569 @@
+@@ -86,5 +116,589 @@
      return result;
    }
  
@@ -135,6 +135,8 @@
 +    let firstP010 = '';
 +    let vramTotalMib = '';
 +    let telemetryLine = '';
++    let syncNvMajor = 0;
++    let colorMgrCaps = '';
 +
 +    const parseProbedBlock = (block: string, targetMap: Record<string, CodecCaps>) => {
 +      const re = /([a-z0-9_]+)=([01])\s+(\d+x\d+)/g;
@@ -169,33 +171,95 @@
 +      }
 +    };
 +
-+    for (const msgObj of logMessages ?? []) {
-+      const msg = msgObj.message.trim();
-+      if (!msg.startsWith('VulkanVideoDevice ')) {
-+        continue;
-+      }
-+      if (msg.startsWith('VulkanVideoDevice copy queue ')) {
-+        computeProcsReady = /compute_procs_ready=1/.test(msg);
-+        nv12ModCount = /preferred_nv12_modifiers=(\d+)/.exec(msg)?.[1] ?? nv12ModCount;
-+        firstNv12 = /first_nv12=(0x[0-9a-fA-F]+)/.exec(msg)?.[1] ?? firstNv12;
-+        p010ModCount = /preferred_p010_modifiers=(\d+)/.exec(msg)?.[1] ?? p010ModCount;
-+        firstP010 = /first_p010=(0x[0-9a-fA-F]+)/.exec(msg)?.[1] ?? firstP010;
-+      } else if (msg.startsWith('VulkanVideoDevice probed capabilities:')) {
-+        const decBlock = /decode\(([^)]+)\)/.exec(msg)?.[1];
-+        if (decBlock) {
-+          parseProbedBlock(decBlock, decCaps);
++    let syncStatusText = 'unknown';
++    let hdrReadyState = false;
++    let foundSync = false;
++    let foundColorMgr = false;
++    let foundCopyQueue = false;
++    let foundProbedCaps = false;
++    let foundVram = false;
++    let foundTelemetry = false;
++    if (logMessages) {
++      for (let i = logMessages.length - 1; i >= 0; --i) {
++        const rawMsg = logMessages[i]?.message ?? '';
++        const msg = rawMsg.trim();
++        if (msg.startsWith('VulkanVideoDevice ')) {
++          if (!foundCopyQueue && msg.startsWith('VulkanVideoDevice copy queue ')) {
++            computeProcsReady = /compute_procs_ready=1/.test(msg);
++            nv12ModCount =
++                /preferred_nv12_modifiers=(\d+)/.exec(msg)?.[1] ?? nv12ModCount;
++            firstNv12 = /first_nv12=(0x[0-9a-fA-F]+)/.exec(msg)?.[1] ?? firstNv12;
++            p010ModCount =
++                /preferred_p010_modifiers=(\d+)/.exec(msg)?.[1] ?? p010ModCount;
++            firstP010 = /first_p010=(0x[0-9a-fA-F]+)/.exec(msg)?.[1] ?? firstP010;
++            foundCopyQueue = true;
++          } else if (
++              !foundProbedCaps &&
++              msg.startsWith('VulkanVideoDevice probed capabilities:')) {
++            const decBlock = /decode\(([^)]+)\)/.exec(msg)?.[1];
++            if (decBlock) {
++              parseProbedBlock(decBlock, decCaps);
++            }
++            const encBlock = /encode\(([^)]+)\)/.exec(msg)?.[1];
++            if (encBlock) {
++              parseProbedBlock(encBlock, encCaps);
++            }
++            foundProbedCaps = true;
++          } else if (!foundVram && msg.startsWith('VulkanVideoDevice VRAM ')) {
++            const mib = /total=(\d+\s*MiB)/.exec(msg)?.[1];
++            if (mib) {
++              vramTotalMib = mib;
++            }
++            foundVram = true;
++          } else if (
++              !foundTelemetry &&
++              msg.startsWith('VulkanVideoDevice telemetry:')) {
++            telemetryLine = msg;
++            foundTelemetry = true;
++          }
++        } else {
++          if (!foundSync) {
++            const syncMatch = rawMsg.match(
++                /wp_linux_drm_syncobj_manager_v1 (enabled|disabled)[^)]*nvidia_major=(\d+)/);
++            if (syncMatch) {
++              const enabled = syncMatch[1] === 'enabled';
++              const nvMajor = Number(syncMatch[2]);
++              syncStatusText = enabled ? 'enabled' : 'disabled';
++              foundSync = true;
++              syncNvMajor = nvMajor;
++            }
++          }
++          if (!foundColorMgr) {
++            const cmMatch = rawMsg.match(
++                /WaylandWpColorManager: ready \(pq=([01]), hlg=([01]), bt2020=([01]), mdcv=([01]), clli=([01])\)/);
++            if (cmMatch) {
++              const pq = cmMatch[1] === '1';
++              const hlg = cmMatch[2] === '1';
++              const bt2020 = cmMatch[3] === '1';
++              const mdcv = cmMatch[4] === '1';
++              const caps: string[] = [];
++              if (pq) {
++                caps.push('PQ');
++              }
++              if (hlg) {
++                caps.push('HLG');
++              }
++              if (bt2020) {
++                caps.push('BT.2020');
++              }
++              if (mdcv) {
++                caps.push('MDCV');
++              }
++              hdrReadyState = pq && bt2020;
++              colorMgrCaps = caps.join(' · ') || 'SDR';
++              foundColorMgr = true;
++            }
++          }
 +        }
-+        const encBlock = /encode\(([^)]+)\)/.exec(msg)?.[1];
-+        if (encBlock) {
-+          parseProbedBlock(encBlock, encCaps);
++        if (foundCopyQueue && foundProbedCaps && foundVram && foundTelemetry &&
++            foundSync && foundColorMgr) {
++          break;
 +        }
-+      } else if (msg.startsWith('VulkanVideoDevice VRAM ')) {
-+        const mib = /total=(\d+\s*MiB)/.exec(msg)?.[1];
-+        if (mib) {
-+          vramTotalMib = mib;
-+        }
-+      } else if (msg.startsWith('VulkanVideoDevice telemetry:')) {
-+        telemetryLine = msg;
 +      }
 +    }
 +
@@ -457,65 +521,22 @@
 +      });
 +    }
 +
-+    let syncStatusText = 'unknown';
-+    let hdrReadyState = false;
-+    let foundSync = false;
-+    let foundColorMgr = false;
-+    if (logMessages) {
-+      for (let i = logMessages.length - 1; i >= 0; --i) {
-+        const msg = logMessages[i]?.message ?? '';
-+        if (!foundSync) {
-+          const syncMatch = msg.match(
-+              /wp_linux_drm_syncobj_manager_v1 (enabled|disabled)[^)]*nvidia_major=(\d+)/);
-+          if (syncMatch) {
-+            const enabled = syncMatch[1] === 'enabled';
-+            const nvMajor = Number(syncMatch[2]);
-+            items.push({
-+              label: 'Wayland Explicit Sync',
-+              sublabel: nvMajor > 0 ? `NVIDIA ${nvMajor}` : undefined,
-+              value: enabled ? 'Enabled' : 'Disabled',
-+              cssClass: enabled ? 'feature-green' : 'feature-yellow',
-+            });
-+            syncStatusText = enabled ? 'enabled' : 'disabled';
-+            foundSync = true;
-+          }
-+        }
-+        if (!foundColorMgr) {
-+          const cmMatch = msg.match(
-+              /WaylandWpColorManager: ready \(pq=([01]), hlg=([01]), bt2020=([01]), mdcv=([01]), clli=([01])\)/);
-+          if (cmMatch) {
-+            const pq = cmMatch[1] === '1';
-+            const hlg = cmMatch[2] === '1';
-+            const bt2020 = cmMatch[3] === '1';
-+            const mdcv = cmMatch[4] === '1';
-+            const caps: string[] = [];
-+            if (pq) {
-+              caps.push('PQ');
-+            }
-+            if (hlg) {
-+              caps.push('HLG');
-+            }
-+            if (bt2020) {
-+              caps.push('BT.2020');
-+            }
-+            if (mdcv) {
-+              caps.push('MDCV');
-+            }
-+            const hdrReady = pq && bt2020;
-+            hdrReadyState = hdrReady;
-+            items.push({
-+              label: 'Wayland Color Management',
-+              sublabel: caps.join(' · ') || 'SDR',
-+              value: hdrReady ? 'HDR Ready' : 'SDR Only',
-+              cssClass: hdrReady ? 'feature-green' : 'feature-yellow',
-+            });
-+            foundColorMgr = true;
-+          }
-+        }
-+        if (foundSync && foundColorMgr) {
-+          break;
-+        }
-+      }
++    if (foundSync) {
++      items.push({
++        label: 'Wayland Explicit Sync',
++        sublabel: syncNvMajor > 0 ? `NVIDIA ${syncNvMajor}` : undefined,
++        value: syncStatusText === 'enabled' ? 'Enabled' : 'Disabled',
++        cssClass:
++            syncStatusText === 'enabled' ? 'feature-green' : 'feature-yellow',
++      });
++    }
++    if (foundColorMgr) {
++      items.push({
++        label: 'Wayland Color Management',
++        sublabel: colorMgrCaps || 'SDR',
++        value: hdrReadyState ? 'HDR Ready' : 'SDR Only',
++        cssClass: hdrReadyState ? 'feature-green' : 'feature-yellow',
++      });
 +    }
 +
 +    const envSync =
@@ -604,7 +625,6 @@
 +      telemetryPreviewJson,
 +    };
 +  }
- 
    toString(): string {
      return JSON.stringify(this.vulkanInfo_, null, 2);
 --- a/content/browser/resources/gpu/info_view.ts
@@ -635,13 +655,29 @@
    workaroundsForHardwareGpu: ['Driver Bug Workarounds for Hardware GPU', 'ul'],
    problemsForHardwareGpu: ['Problems Detected for Hardware GPU', 'ul'],
    logMessages: ['Log Messages', 'ul'],
-@@ -532,10 +533,29 @@
+@@ -332,6 +333,10 @@
+ export class InfoViewElement extends CustomElement {
+   browserBridge?: BrowserBridge;
+   sections?: Sections;
++  // <if expr="enable_vulkan">
++  private lastVulkanInfoRaw_: string|null = null;
++  private lastParsedVulkanInfo_: VulkanInfo|null = null;
++  // </if>
+ 
+   static override get template() {
+     return getTemplate();
+@@ -532,10 +537,34 @@
      if (gpuInfo) {
        // Not using jstemplate here for blocklist status because we construct
        // href from data, which jstemplate can't seem to do.
 +      // <if expr="enable_vulkan">
-+      const parsedVulkanInfo =
-+          gpuInfo.vulkanInfo ? new VulkanInfo(gpuInfo.vulkanInfo) : null;
++      const rawVulkanInfo = gpuInfo.vulkanInfo ?? null;
++      if (rawVulkanInfo !== this.lastVulkanInfoRaw_) {
++        this.lastVulkanInfoRaw_ = rawVulkanInfo;
++        this.lastParsedVulkanInfo_ =
++            rawVulkanInfo ? new VulkanInfo(rawVulkanInfo) : null;
++      }
++      const parsedVulkanInfo = this.lastParsedVulkanInfo_;
 +      const vulkanDashboard = parsedVulkanInfo ?
 +          parsedVulkanInfo.getVulkanDashboardData(
 +              gpuInfo.videoAcceleratorsInfo,
@@ -666,7 +702,7 @@
        } else {
          sections.featureStatus.list.textContent = '';
          sections.problems.list.hidden = true;
-@@ -580,12 +596,12 @@
+@@ -580,12 +609,12 @@
        // <if expr="enable_vulkan">
        this.setTable_(
            sections.vulkanInfo,
@@ -682,7 +718,7 @@
        // </if>
        this.setTable_(sections.devicePerfInfo, gpuInfo.devicePerfInfo);
      } else {
-@@ -599,6 +615,9 @@
+@@ -599,6 +628,9 @@
      // Log messages
      sections.logMessages.list.textContent = '';
      browserBridge.logMessages.forEach(messageObj => {
@@ -692,7 +728,7 @@
        sections.logMessages.list.appendChild(
            createElem('li', `${messageObj.header}: ${messageObj.message}`));
      });
-@@ -641,7 +660,8 @@
+@@ -641,7 +673,8 @@
  
    private appendFeatureInfo_(
        featureInfo: FeatureStatus, featureStatusList: HTMLElement,
@@ -702,7 +738,7 @@
      // Feature map
      const featureLabelMap: Record<string, string> = {
        '2d_canvas': 'Canvas',
-@@ -699,24 +719,33 @@
+@@ -699,24 +732,33 @@
        'enabled_force_on': {'label': 'Force enabled', 'class': 'feature-green'},
      };
  
@@ -742,7 +778,7 @@
          createElem(
              'span',
              statusInfo ? {
-@@ -731,6 +762,87 @@
+@@ -731,6 +773,91 @@
        ]));
      }
  
@@ -811,10 +847,14 @@
 +        details.appendChild(createElem(
 +            'summary',
 +            {textContent: 'Inspect Anonymous Telemetry JSON'}));
-+        details.appendChild(createElem('pre', {
-+          className: 'vk-telemetry-pre',
-+          textContent: vulkanDashboard.telemetryPreviewJson,
-+        }));
++        const pre = createElem('pre', {className: 'vk-telemetry-pre'});
++        const previewJson = vulkanDashboard.telemetryPreviewJson;
++        details.addEventListener('toggle', () => {
++          if (details.open && !pre.textContent) {
++            pre.textContent = previewJson;
++          }
++        });
++        details.appendChild(pre);
 +        vkCard.appendChild(details);
 +      }
 +

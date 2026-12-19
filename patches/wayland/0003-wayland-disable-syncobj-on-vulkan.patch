@@ -20,7 +20,7 @@
  #include "base/strings/string_util.h"
  #include "base/system/sys_info.h"
  #include "base/trace_event/trace_event.h"
-@@ -98,6 +102,106 @@
+@@ -98,6 +103,106 @@
  constexpr uint32_t kMaxWpContentTypeVersion = 1;
  constexpr uint32_t kMaxFixesVersion = 2;
  
@@ -127,7 +127,7 @@
  int64_t ConvertTimespecToMicros(const struct timespec& ts) {
    // On 32-bit systems, the calculation cannot overflow int64_t.
    // 2**32 * 1000000 + 2**64 / 1000 < 2**63
-@@ -671,8 +750,32 @@
+@@ -671,8 +776,40 @@
    } else if (!linux_drm_syncobj_manager_ &&
               (UNSAFE_TODO(
                    strcmp(interface, "wp_linux_drm_syncobj_manager_v1")) == 0)) {
@@ -137,18 +137,26 @@
 +    // Vulkan, as older NVIDIA SYNC_FD -> drm_syncobj timeline import can leave
 +    // KWin/Mutter waiting on acquire points and rendering a transparent window.
 +    const auto* cmd = base::CommandLine::ForCurrentProcess();
++    const bool has_enable_switch =
++        cmd && cmd->HasSwitch("enable-wayland-drm-syncobj");
++    const bool has_disable_switch =
++        cmd && cmd->HasSwitch("disable-wayland-drm-syncobj");
 +    const bool vulkan_requested = IsVulkanRequested(cmd);
-+    const bool is_nvidia = HasNvidiaDrmRenderNode();
-+    const int nv_major = is_nvidia ? GetNvidiaDriverMajorVersion() : 0;
-+    const bool old_nvidia_vulkan =
-+        vulkan_requested && is_nvidia && nv_major < 570;
++    bool is_nvidia = false;
++    int nv_major = 0;
 +    bool allow_syncobj = false;
-+    if (cmd && cmd->HasSwitch("enable-wayland-drm-syncobj")) {
++    if (has_enable_switch) {
 +      allow_syncobj = enable_linux_drm_syncobj_for_testing_ ||
 +                      MinSupportedKernelForLinuxDrmSyncobj();
-+    } else if (cmd && cmd->HasSwitch("disable-wayland-drm-syncobj")) {
++    } else if (has_disable_switch) {
 +      allow_syncobj = false;
 +    } else {
++      if (vulkan_requested && !enable_linux_drm_syncobj_for_testing_) {
++        is_nvidia = HasNvidiaDrmRenderNode();
++        nv_major = is_nvidia ? GetNvidiaDriverMajorVersion() : 0;
++      }
++      const bool old_nvidia_vulkan =
++          vulkan_requested && is_nvidia && nv_major < 570;
 +      allow_syncobj = (enable_linux_drm_syncobj_for_testing_ ||
 +                       !old_nvidia_vulkan) &&
 +                      (enable_linux_drm_syncobj_for_testing_ ||

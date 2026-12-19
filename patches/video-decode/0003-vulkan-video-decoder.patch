@@ -298,7 +298,7 @@
 +#endif  // MEDIA_GPU_VULKAN_VULKAN_VIDEO_DEVICE_H_
 --- /dev/null
 +++ b/media/gpu/vulkan/vulkan_video_device.cc
-@@ -0,0 +1,1375 @@
+@@ -0,0 +1,1381 @@
 +// Copyright 2026 The Vulcanium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -1483,6 +1483,9 @@
 +}
 +
 +void VulkanVideoDevice::LogTelemetrySnapshot() {
++  if (!VLOG_IS_ON(1)) {
++    return;
++  }
 +  int decoders = 0;
 +  uint64_t reserved_bytes = 0;
 +  {
@@ -1495,6 +1498,9 @@
 +
 +void VulkanVideoDevice::LogTelemetrySnapshotWithStats(int decoders,
 +                                                      uint64_t reserved_bytes) {
++  if (!VLOG_IS_ON(1)) {
++    return;
++  }
 +  const VulkanVramBudget budget = QueryVramBudget();
 +  VLOG(1) << "VulkanVideoDevice telemetry: decoders=" << decoders
 +          << " encoders=" << active_encoders_.load(std::memory_order_relaxed)

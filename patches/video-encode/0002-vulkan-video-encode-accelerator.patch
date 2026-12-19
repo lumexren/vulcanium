@@ -52,7 +52,7 @@
  #if BUILDFLAG(IS_FUCHSIA)
  #include "media/fuchsia/video/fuchsia_video_encode_accelerator.h"
  #endif
-@@ -86,6 +87,19 @@
+@@ -86,6 +90,19 @@
  }
  #endif
  
@@ -72,7 +72,7 @@
  #if BUILDFLAG(IS_ANDROID)
  std::unique_ptr<VideoEncodeAccelerator> CreateAndroidVEA(
      const gpu::GpuPreferences&,
-@@ -185,5 +199,31 @@
+@@ -185,5 +202,31 @@
    if (gpu_preferences.disable_accelerated_video_encode) {
      return {};
    }
@@ -265,7 +265,7 @@
 +#endif  // MEDIA_GPU_VULKAN_VULKAN_VIDEO_ENCODE_ACCELERATOR_H_
 --- /dev/null
 +++ b/media/gpu/vulkan/vulkan_video_encode_accelerator.cc
-@@ -0,0 +1,5414 @@
+@@ -0,0 +1,5440 @@
 +// Copyright 2026 The Vulcanium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -1125,7 +1125,7 @@
 +
 +  VkImageMemoryBarrier pre[3]{
 +      {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-+       .srcAccessMask = (sem_count > 0) ? 0u : VK_ACCESS_MEMORY_WRITE_BIT,
++       .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
 +       .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
 +       .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
 +       .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -2720,6 +2720,7 @@
 +
 +struct EncodeCopySlot {
 +  VkCommandPool cmd_pool = VK_NULL_HANDLE;
++  uint32_t cmd_pool_qf = UINT32_MAX;
 +  VkCommandBuffer cmd_buf = VK_NULL_HANDLE;
 +  VkFence fence = VK_NULL_HANDLE;
 +  VkImage src_img = VK_NULL_HANDLE;
@@ -3642,6 +3643,11 @@
 +      return false;
 +    }
 +    if (state->dst_views_cache.size() >= 32) {
++      for (auto& s : state->slots) {
++        if (s.in_flight) {
++          ReapEncodeCopySlot(vk_dev, p, state, s, /*wait=*/true);
++        }
++      }
 +      for (auto& cached : state->dst_views_cache) {
 +        if (cached.y_view != VK_NULL_HANDLE) {
 +          p.vkDestroyImageView(dev, cached.y_view, nullptr);
@@ -3758,7 +3764,7 @@
 +
 +  VkImageMemoryBarrier pre[3]{
 +      {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-+       .srcAccessMask = (sem_count > 0) ? 0u : VK_ACCESS_MEMORY_WRITE_BIT,
++       .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
 +       .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
 +       .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
 +       .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -4169,6 +4175,11 @@
 +    }
 +
 +    if (state->dst_views_cache.size() >= 32) {
++      for (auto& s : state->slots) {
++        if (s.in_flight) {
++          ReapEncodeCopySlot(vk_dev, p, state, s, /*wait=*/true);
++        }
++      }
 +      for (auto& cached : state->dst_views_cache) {
 +        if (cached.y_view != VK_NULL_HANDLE) {
 +          p.vkDestroyImageView(dev, cached.y_view, nullptr);
@@ -4277,7 +4288,7 @@
 +
 +  VkImageMemoryBarrier pre[3]{
 +      {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-+       .srcAccessMask = (sem_count > 0) ? 0u : VK_ACCESS_MEMORY_WRITE_BIT,
++       .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
 +       .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
 +       .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
 +       .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -4474,8 +4485,7 @@
 +    p.rate_control_modes =
 +        VideoEncodeAccelerator::kConstantMode |
 +        VideoEncodeAccelerator::kVariableMode;
-+    p.scalability_modes = {SVCScalabilityMode::kL1T1, SVCScalabilityMode::kL1T2,
-+                           SVCScalabilityMode::kL1T3};
++    p.scalability_modes = {SVCScalabilityMode::kL1T1};
 +    p.gpu_supported_pixel_formats = {
 +        PIXEL_FORMAT_NV12, PIXEL_FORMAT_P010LE, PIXEL_FORMAT_ARGB,
 +        PIXEL_FORMAT_XRGB, PIXEL_FORMAT_ABGR,   PIXEL_FORMAT_XBGR,
@@ -4655,7 +4665,9 @@
 +  codec_context_->pix_fmt = AV_PIX_FMT_VULKAN;
 +  codec_context_->hw_device_ctx = av_buffer_ref(hw_device_ctx_);
 +  codec_context_->hw_frames_ctx = av_buffer_ref(hw_frames_ctx_);
-+  codec_context_->gop_size = config.gop_length.value_or(kDefaultGopLength);
++  codec_context_->gop_size =
++      config.gop_length.value_or(config.require_low_delay ? 3000
++                                                          : kDefaultGopLength);
 +  codec_context_->max_b_frames = 0;
 +
 +  int profile = AVProfileForVideoCodecProfile(config.output_profile);
@@ -4834,12 +4846,26 @@
 +  const uint32_t qf_override =
 +      (is_rgb_compute || is_yuv_scale) ? copy_info->compute_queue_family
 +                                       : copy_info->copy_queue_family;
++  if (slot.cmd_pool != VK_NULL_HANDLE && slot.cmd_pool_qf != qf_override) {
++    if (slot.in_flight &&
++        !ReapEncodeCopySlot(vk_dev, copy_info->procs, copy_state_.get(), slot,
++                            /*wait=*/true)) {
++      return false;
++    }
++    DestroyCopyCmdResources(vk_dev, copy_info->procs, slot.cmd_pool,
++                            slot.fence);
++    slot.cmd_pool = VK_NULL_HANDLE;
++    slot.cmd_buf = VK_NULL_HANDLE;
++    slot.fence = VK_NULL_HANDLE;
++    slot.cmd_pool_qf = UINT32_MAX;
++  }
 +  if (slot.cmd_pool == VK_NULL_HANDLE) {
 +    if (!CreateCopyCmdResources(vk_dev, *copy_info, &slot.cmd_pool,
 +                                &slot.cmd_buf, &slot.fence,
 +                                copy_info->has_sync_fd_fence, qf_override)) {
 +      return false;
 +    }
++    slot.cmd_pool_qf = qf_override;
 +  }
 +  if (slot.in_flight &&
 +      !ReapEncodeCopySlot(vk_dev, copy_info->procs, copy_state_.get(), slot,
@@ -5682,7 +5708,7 @@
 +}  // namespace media
 --- a/media/video/video_encode_accelerator_adapter.cc
 +++ b/media/video/video_encode_accelerator_adapter.cc
-@@ -692,7 +692,15 @@
+@@ -692,6 +692,14 @@
    base::expected<scoped_refptr<VideoFrame>, EncoderStatus> result(
        scoped_refptr<VideoFrame>(nullptr));
 -  if (use_gpu_buffer)
