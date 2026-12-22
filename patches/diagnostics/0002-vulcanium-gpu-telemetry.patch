@@ -1,0 +1,997 @@
+--- a/gpu/config/gpu_finch_features.h
++++ b/gpu/config/gpu_finch_features.h
+@@ -10,5 +10,7 @@
+ #define GPU_CONFIG_GPU_FINCH_FEATURES_H_
+ 
++#include <cstdint>
++#include <string>
+ #include <type_traits>
+ 
+ #include "base/feature_list.h"
+@@ -71,6 +73,24 @@
+ GPU_CONFIG_EXPORT BASE_DECLARE_FEATURE(kSkiaGraphitePrecompilation);
+ GPU_CONFIG_EXPORT BASE_DECLARE_FEATURE(kSkiaGraphiteUsePersistentCache);
+ GPU_CONFIG_EXPORT bool SkiaGraphiteUsesPersistentCache();
++GPU_CONFIG_EXPORT BASE_DECLARE_FEATURE(kVulcaniumTelemetry);
++#if BUILDFLAG(IS_LINUX)
++struct GPU_CONFIG_EXPORT VulcaniumLinuxEnv {
++  std::string distro = "unknown";
++  std::string kernel;
++  std::string session_type = "other";
++  std::string compositor = "other";
++  std::string wayland_hdr = "n/a";
++  int nvidia_major = 0;
++};
++GPU_CONFIG_EXPORT const VulcaniumLinuxEnv& GetVulcaniumLinuxEnv();
++GPU_CONFIG_EXPORT std::string DetectVulcaniumWaylandExplicitSync(
++    const VulcaniumLinuxEnv& env,
++    uint32_t vendor_id);
++GPU_CONFIG_EXPORT std::string DetectVulcaniumDriverVendor(
++    uint32_t vendor_id,
++    const std::string& driver_vendor);
++#endif
+ 
+ // Enables switching Graphite from the sort-based draw ordering to the
+ // layer-based system.
+--- a/gpu/config/gpu_finch_features.cc
++++ b/gpu/config/gpu_finch_features.cc
+@@ -6,12 +6,19 @@
+ #include "gpu/config/gpu_finch_features.h"
+ 
++#include <cstdlib>
+ #include <string_view>
+ 
+ #include "base/byte_size.h"
+ #include "base/command_line.h"
+ #include "base/feature_list.h"
++#include "base/files/file_path.h"
++#include "base/files/file_util.h"
+ #include "base/logging.h"
+ #include "base/no_destructor.h"
++#include "base/strings/string_util.h"
+ #include "base/synchronization/atomic_flag.h"
+ #include "build/build_config.h"
++#if BUILDFLAG(IS_LINUX)
++#include <sys/utsname.h>
++#endif
+ #include "gpu/config/gpu_feature_info.h"
+@@ -445,6 +452,150 @@
+   return base::FeatureList::IsEnabled(kSkiaGraphiteUsePersistentCache);
+ }
+ 
++BASE_FEATURE(kVulcaniumTelemetry, base::FEATURE_ENABLED_BY_DEFAULT);
++
++#if BUILDFLAG(IS_LINUX)
++const VulcaniumLinuxEnv& GetVulcaniumLinuxEnv() {
++  static const base::NoDestructor<VulcaniumLinuxEnv> kEnv([]() {
++    VulcaniumLinuxEnv env;
++    std::string os_rel;
++    if (base::ReadFileToStringWithMaxSize(base::FilePath("/etc/os-release"),
++                                           &os_rel, 8192)) {
++      size_t pos = 0;
++      while (pos < os_rel.size()) {
++        size_t eol = os_rel.find('\n', pos);
++        if (eol == std::string::npos) {
++          eol = os_rel.size();
++        }
++        std::string_view line(os_rel.data() + pos, eol - pos);
++        if (line.starts_with("ID=")) {
++          std::string_view val = line.substr(3);
++          if (val.size() >= 2 &&
++              ((val.front() == '"' && val.back() == '"') ||
++               (val.front() == '\'' && val.back() == '\''))) {
++            val = val.substr(1, val.size() - 2);
++          }
++          std::string clean;
++          for (char c : val) {
++            char lc = base::ToLowerASCII(c);
++            if ((lc >= 'a' && lc <= 'z') || (lc >= '0' && lc <= '9') ||
++                lc == '_' || lc == '-') {
++              clean.push_back(lc);
++              if (clean.size() >= 32) {
++                break;
++              }
++            }
++          }
++          if (!clean.empty()) {
++            env.distro = std::move(clean);
++          }
++          break;
++        }
++        pos = eol + 1;
++      }
++    }
++    struct utsname u {};
++    if (uname(&u) == 0) {
++      std::string rel(u.release);
++      size_t d1 = rel.find('.');
++      size_t d2 = (d1 == std::string::npos) ? std::string::npos
++                                            : rel.find('.', d1 + 1);
++      env.kernel = (d2 == std::string::npos) ? rel : rel.substr(0, d2);
++    }
++    if (const char* xdg = std::getenv("XDG_SESSION_TYPE"); xdg && *xdg) {
++      std::string s = base::ToLowerASCII(xdg);
++      if (s == "wayland" || s == "x11") {
++        env.session_type = s;
++      }
++    } else if (std::getenv("WAYLAND_DISPLAY")) {
++      env.session_type = "wayland";
++    } else if (std::getenv("DISPLAY")) {
++      env.session_type = "x11";
++    }
++    env.compositor = env.session_type == "x11" ? "x11" : "other";
++    if (env.session_type == "wayland") {
++      if (std::getenv("HYPRLAND_INSTANCE_SIGNATURE")) {
++        env.compositor = "hyprland";
++      } else if (std::getenv("SWAYSOCK")) {
++        env.compositor = "sway";
++      } else if (const char* desk = std::getenv("XDG_CURRENT_DESKTOP");
++                 desk && *desk) {
++        std::string s = base::ToLowerASCII(desk);
++        if (s.find("kde") != std::string::npos ||
++            s.find("plasma") != std::string::npos) {
++          env.compositor = "kwin";
++        } else if (s.find("hyprland") != std::string::npos) {
++          env.compositor = "hyprland";
++        } else if (s.find("gnome") != std::string::npos) {
++          env.compositor = "mutter";
++        } else if (s.find("sway") != std::string::npos) {
++          env.compositor = "sway";
++        } else if (s.find("cosmic") != std::string::npos) {
++          env.compositor = "cosmic";
++        } else if (s.find("niri") != std::string::npos) {
++          env.compositor = "niri";
++        } else if (s.find("xfce") != std::string::npos) {
++          env.compositor = "xfce";
++        }
++      }
++      env.wayland_hdr = (env.compositor == "kwin" ||
++                         env.compositor == "hyprland" ||
++                         env.compositor == "mutter" ||
++                         env.compositor == "cosmic")
++                            ? "supported"
++                            : "unknown";
++    }
++    std::string nv_ver;
++    if (base::ReadFileToString(base::FilePath("/sys/module/nvidia/version"),
++                               &nv_ver)) {
++      for (char c : nv_ver) {
++        if (c < '0' || c > '9') {
++          break;
++        }
++        env.nvidia_major = env.nvidia_major * 10 + (c - '0');
++      }
++    }
++    return env;
++  }());
++  return *kEnv;
++}
++
++std::string DetectVulcaniumWaylandExplicitSync(const VulcaniumLinuxEnv& env,
++                                               uint32_t vendor_id) {
++  if (env.session_type != "wayland") {
++    return "n/a";
++  }
++  const auto* cmd = base::CommandLine::ForCurrentProcess();
++  if (cmd && cmd->HasSwitch("disable-wayland-drm-syncobj")) {
++    return "disabled";
++  }
++  if (cmd && cmd->HasSwitch("enable-wayland-drm-syncobj")) {
++    return "enabled";
++  }
++  if (vendor_id == 0x10de && env.nvidia_major > 0 && env.nvidia_major < 570) {
++    return "disabled";
++  }
++  return "enabled";
++}
++
++std::string DetectVulcaniumDriverVendor(uint32_t vendor_id,
++                                        const std::string& driver_vendor) {
++  if (!driver_vendor.empty()) {
++    return driver_vendor;
++  }
++  if (vendor_id == 0x10de) {
++    return "NVIDIA";
++  }
++  if (vendor_id == 0x1002) {
++    return "AMD";
++  }
++  if (vendor_id == 0x8086) {
++    return "Intel";
++  }
++  return "other";
++}
++#endif  // BUILDFLAG(IS_LINUX)
++
+ // Enables switching Graphite from the sort-based draw ordering to the
+ // layer-based system.
+ BASE_FEATURE(kSkiaGraphiteDrawListLayer, base::FEATURE_DISABLED_BY_DEFAULT);
+--- a/chrome/browser/about_flags.cc
++++ b/chrome/browser/about_flags.cc
+@@ -5895,6 +5895,11 @@
+     {"enable-vulkan", flag_descriptions::kEnableVulkanName,
+      flag_descriptions::kEnableVulkanDescription, kOsLinux | kOsAndroid,
+      FEATURE_VALUE_TYPE(features::kVulkan)},
++    {"vulcanium-telemetry",
++     "Vulcanium Telemetry",
++     "Sends anonymous GPU, driver, and Vulkan info once per update. See payload at chrome://gpu.",
++     kOsLinux,
++     FEATURE_VALUE_TYPE(features::kVulcaniumTelemetry)},
+     {"force-enable-webgpu-interop", flag_descriptions::kWebGpuInteropName,
+      flag_descriptions::kWebGpuInteropDescription, kOsLinux,
+      FEATURE_VALUE_TYPE(features::kForceEnableWebGpuInterop)},
+--- a/chrome/browser/ui/startup/bad_flags_prompt.cc
++++ b/chrome/browser/ui/startup/bad_flags_prompt.cc
+@@ -5,9 +5,12 @@
+ #include "chrome/browser/ui/startup/bad_flags_prompt.h"
+ 
+ #include <algorithm>
++#include <cstdlib>
++#include <memory>
++#include <set>
+ #include <string>
+ #include <string_view>
+ #include <variant>
+ 
+ #include "base/base_switches.h"
+ #include "base/check.h"
+@@ -57,6 +60,29 @@
+ #include "ui/base/resource/scoped_startup_resource_bundle.h"
+ #include "ui/gfx/native_ui_types.h"
+ #include "ui/views/views_switches.h"
++#include "base/files/file_util.h"
++#include "base/functional/bind.h"
++#include "base/json/json_writer.h"
++#include "base/logging.h"
++#include "base/memory/weak_ptr.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
++#include "base/strings/stringprintf.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/task/thread_pool.h"
++#include "base/time/time.h"
++#include "base/unguessable_token.h"
++#include "base/values.h"
++#include "components/version_info/version_info.h"
++#include "content/public/browser/gpu_data_manager.h"
++#include "gpu/config/gpu_finch_features.h"
++#include "gpu/config/gpu_info.h"
++#include "media/base/video_codecs.h"
++#include "net/base/load_flags.h"
++#include "net/traffic_annotation/network_traffic_annotation.h"
++#include "services/network/public/cpp/resource_request.h"
++#include "services/network/public/cpp/shared_url_loader_factory.h"
++#include "services/network/public/cpp/simple_url_loader.h"
+ 
+ #if BUILDFLAG(IS_WIN)
+ #include "services/webnn/webnn_switches.h"
+@@ -295,9 +321,460 @@
+       /*auto_expire=*/false, /*should_animate=*/false);
+ }
+ 
++#if BUILDFLAG(IS_LINUX)
++base::FilePath GetVulcaniumDir(const char* xdg_env,
++                               const char* home_subdir) {
++  if (const char* xdg = std::getenv(xdg_env); xdg && *xdg) {
++    return base::FilePath(xdg).Append("vulcanium");
++  }
++  if (const char* home = std::getenv("HOME"); home && *home) {
++    return base::FilePath(home).Append(home_subdir).Append("vulcanium");
++  }
++  return base::FilePath("/tmp").Append("vulcanium");
++}
++
++void MaybeShowVulcaniumTelemetryNotice(content::WebContents* web_contents) {
++  if (!web_contents ||
++      !base::FeatureList::IsEnabled(features::kVulcaniumTelemetry)) {
++    return;
++  }
++  static bool notice_checked = false;
++  if (notice_checked) {
++    return;
++  }
++  notice_checked = true;
++
++  const base::FilePath config_dir =
++      GetVulcaniumDir("XDG_CONFIG_HOME", ".config");
++  const base::FilePath marker = config_dir.Append("telemetry_notice_shown");
++  base::WeakPtr<content::WebContents> weak_contents =
++      web_contents->GetWeakPtr();
++  base::ThreadPool::PostTaskAndReplyWithResult(
++      FROM_HERE, {base::MayBlock(), base::TaskPriority::BEST_EFFORT},
++      base::BindOnce(
++          [](base::FilePath dir, base::FilePath marker_path) -> bool {
++            if (base::PathExists(marker_path)) {
++              return false;
++            }
++            base::CreateDirectory(dir);
++            base::WriteFile(marker_path, "1\n");
++            return true;
++          },
++          config_dir, marker),
++      base::BindOnce(
++          [](base::WeakPtr<content::WebContents> contents, bool should_show) {
++            if (!should_show || !contents) {
++              return;
++            }
++            const std::u16string msg =
++                u"Vulcanium sends anonymous GPU, driver, and Vulkan capability "
++                u"telemetry (no personal data). Manage anytime at "
++                u"chrome://settings/help.";
++#if !BUILDFLAG(IS_ANDROID)
++            auto* manager =
++                infobars::BrowserInfoBarManager::From(g_browser_process);
++            tabs::TabInterface* tab =
++                tabs::TabInterface::MaybeGetFromContents(contents.get());
++            if (manager && tab) {
++              infobars::InfoBarShowParams params;
++              params.message_text = msg;
++              manager->Show(
++                  tab, infobars::InfoBarDelegate::BAD_FLAGS_INFOBAR_DELEGATE,
++                  std::move(params));
++            }
++#endif
++          },
++          weak_contents));
++}
++
++std::string DetectVulcaniumVariant() {
++  for (const char* env_name : {"CHROME_DESKTOP", "HELIUM_DESKTOP"}) {
++    if (const char* val = std::getenv(env_name); val && *val) {
++      std::string s = base::ToLowerASCII(val);
++      if (s.find("ungoogled-vulcanium") != std::string::npos) {
++        return "ungoogled-vulcanium";
++      }
++      if (s.find("helcanium") != std::string::npos) {
++        return "helcanium";
++      }
++      if (s.find("vulcanium") != std::string::npos) {
++        return "vulcanium";
++      }
++    }
++  }
++  return "vulcanium";
++}
++
++std::string CodecFamilyName(gpu::VideoCodecProfile profile) {
++  const int p = static_cast<int>(profile);
++  if (p >= static_cast<int>(media::H264PROFILE_MIN) &&
++      p <= static_cast<int>(media::H264PROFILE_MAX)) {
++    return "H264";
++  }
++  if (p >= static_cast<int>(media::VP9PROFILE_MIN) &&
++      p <= static_cast<int>(media::VP9PROFILE_MAX)) {
++    return "VP9";
++  }
++  if (p >= static_cast<int>(media::HEVCPROFILE_MIN) &&
++      p <= static_cast<int>(media::HEVCPROFILE_MAX)) {
++    return "HEVC";
++  }
++  if (p >= static_cast<int>(media::AV1PROFILE_MIN) &&
++      p <= static_cast<int>(media::AV1PROFILE_MAX)) {
++    return "AV1";
++  }
++  return "";
++}
++
++std::string GetOrCreateVulcaniumClientId() {
++  const base::FilePath config_dir =
++      GetVulcaniumDir("XDG_CONFIG_HOME", ".config");
++  const base::FilePath id_path = config_dir.Append("telemetry_id");
++  std::string existing;
++  if (base::ReadFileToStringWithMaxSize(id_path, &existing, 128)) {
++    base::TrimWhitespaceASCII(existing, base::TRIM_ALL, &existing);
++    std::string lower = base::ToLowerASCII(existing);
++    if (lower.size() == 32 &&
++        std::all_of(lower.begin(), lower.end(), [](char c) {
++          return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
++        })) {
++      return lower;
++    }
++  }
++  const std::string created =
++      base::ToLowerASCII(base::UnguessableToken::Create().ToString());
++  base::CreateDirectory(config_dir);
++  base::WriteFile(id_path, created + "\n");
++  return created;
++}
++
++void SendVulcaniumTelemetryAttempt(int retries_left) {
++  if (!base::FeatureList::IsEnabled(features::kVulcaniumTelemetry) ||
++      !g_browser_process || !g_browser_process->shared_url_loader_factory()) {
++    return;
++  }
++  auto* gpu_mgr = content::GpuDataManager::GetInstance();
++  if (!gpu_mgr) {
++    return;
++  }
++  const gpu::GPUInfo gpu_info = gpu_mgr->GetGPUInfo();
++  if (!gpu_info.IsInitialized()) {
++    if (retries_left > 0) {
++      base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++          FROM_HERE,
++          base::BindOnce(&SendVulcaniumTelemetryAttempt, retries_left - 1),
++          base::Seconds(3));
++    }
++    return;
++  }
++  if (gpu_info.video_decode_accelerator_supported_profiles.empty() &&
++      retries_left > 0) {
++    base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++        FROM_HERE,
++        base::BindOnce(&SendVulcaniumTelemetryAttempt, retries_left - 1),
++        base::Seconds(3));
++    return;
++  }
++
++  const auto& active = gpu_info.active_gpu();
++  const std::string app_version(version_info::GetVersionNumber());
++  const std::string variant = DetectVulcaniumVariant();
++  const std::string gpu_vendor = base::StringPrintf("0x%04x", active.vendor_id);
++  const std::string gpu_device = base::StringPrintf("0x%04x", active.device_id);
++  const std::string driver_version = active.driver_version;
++  const std::string backend =
++      base::FeatureList::IsEnabled(features::kSkiaGraphite)
++          ? "SkiaGraphite"
++          : (gpu_info.vulkan_info.has_value() ? "GaneshVulkan" : "OpenGL");
++
++  std::string vulkan_api;
++  std::string dmabuf_modifiers = "unknown";
++  if (gpu_info.vulkan_info.has_value()) {
++    uint32_t ver = 0;
++    if (!gpu_info.vulkan_info->physical_devices.empty()) {
++      ver = gpu_info.vulkan_info->physical_devices[0].properties.apiVersion;
++    }
++    if (ver == 0) {
++      ver = gpu_info.vulkan_info->api_version;
++    }
++    if (ver == 0) {
++      ver = gpu_info.vulkan_info->used_api_version;
++    }
++    if (ver != 0) {
++      vulkan_api = base::StringPrintf("%u.%u.%u", VK_VERSION_MAJOR(ver),
++                                      VK_VERSION_MINOR(ver),
++                                      VK_VERSION_PATCH(ver));
++    }
++    dmabuf_modifiers = "unsupported";
++    for (const auto& pd : gpu_info.vulkan_info->physical_devices) {
++      for (const auto& ext : pd.extensions) {
++        if (std::string_view(ext.extensionName) ==
++            "VK_EXT_image_drm_format_modifier") {
++          dmabuf_modifiers = "supported";
++          break;
++        }
++      }
++      if (dmabuf_modifiers == "supported") {
++        break;
++      }
++    }
++  }
++
++  const std::string dedup_key = base::JoinString(
++      {"v2c", app_version, variant, gpu_vendor, gpu_device, driver_version,
++       vulkan_api, backend},
++      "|");
++  const base::FilePath cache_dir = GetVulcaniumDir("XDG_CACHE_HOME", ".cache");
++  const base::FilePath last_sent_path = cache_dir.Append("telemetry_last_sent");
++
++  std::set<std::string> dec_codecs;
++  bool decode_10bit = false;
++  for (const auto& p : gpu_info.video_decode_accelerator_supported_profiles) {
++    if (auto name = CodecFamilyName(p.profile); !name.empty()) {
++      dec_codecs.insert(std::move(name));
++    }
++    const int prof = static_cast<int>(p.profile);
++    if (prof == static_cast<int>(media::HEVCPROFILE_MAIN10) ||
++        prof == static_cast<int>(media::VP9PROFILE_PROFILE2)) {
++      decode_10bit = true;
++    }
++  }
++  std::set<std::string> enc_codecs;
++  bool encode_10bit = false;
++  for (const auto& p : gpu_info.video_encode_accelerator_supported_profiles) {
++    if (auto name = CodecFamilyName(p.profile); !name.empty()) {
++      enc_codecs.insert(std::move(name));
++    }
++    if (static_cast<int>(p.profile) ==
++        static_cast<int>(media::HEVCPROFILE_MAIN10)) {
++      encode_10bit = true;
++    }
++  }
++  if ((dec_codecs.empty() || enc_codecs.empty()) &&
++      gpu_info.vulkan_info.has_value()) {
++    for (const auto& pd : gpu_info.vulkan_info->physical_devices) {
++      auto has_ext = [&](std::string_view name) {
++        for (const auto& ext : pd.extensions) {
++          if (std::string_view(ext.extensionName) == name) {
++            return true;
++          }
++        }
++        return false;
++      };
++      if (dec_codecs.empty() && has_ext("VK_KHR_video_decode_queue")) {
++        if (has_ext("VK_KHR_video_decode_h264")) {
++          dec_codecs.insert("H264");
++        }
++        if (has_ext("VK_KHR_video_decode_h265")) {
++          dec_codecs.insert("HEVC");
++        }
++        if (has_ext("VK_KHR_video_decode_vp9")) {
++          dec_codecs.insert("VP9");
++        }
++        if (has_ext("VK_KHR_video_decode_av1")) {
++          dec_codecs.insert("AV1");
++        }
++      }
++      if (enc_codecs.empty() && has_ext("VK_KHR_video_encode_queue")) {
++        if (has_ext("VK_KHR_video_encode_h264")) {
++          enc_codecs.insert("H264");
++        }
++        if (has_ext("VK_KHR_video_encode_h265")) {
++          enc_codecs.insert("HEVC");
++        }
++        if (has_ext("VK_KHR_video_encode_av1")) {
++          enc_codecs.insert("AV1");
++        }
++      }
++    }
++  }
++
++  const std::string driver_vendor =
++      features::DetectVulcaniumDriverVendor(active.vendor_id,
++                                            active.driver_vendor);
++  const std::string webgpu_status =
++      gpu_mgr->GetFeatureStatus(gpu::GPU_FEATURE_TYPE_ACCELERATED_WEBGPU) ==
++              gpu::kGpuFeatureStatusEnabled
++          ? "enabled"
++          : "disabled";
++  const bool software_fallback =
++      !gpu_mgr->HardwareAccelerationEnabled() ||
++      base::ToLowerASCII(gpu_info.gl_renderer).find("swiftshader") !=
++          std::string::npos;
++
++  base::DictValue payload;
++  payload.Set("schema_version", 2);
++  payload.Set("app_version", app_version);
++  payload.Set("variant", variant);
++  payload.Set("gpu_vendor", gpu_vendor);
++  payload.Set("gpu_device", gpu_device);
++  payload.Set("gpu_name", active.device_string);
++  payload.Set("driver_vendor", driver_vendor);
++  payload.Set("driver_version", driver_version);
++  payload.Set("vulkan_api", vulkan_api);
++  payload.Set("backend", backend);
++  payload.Set("webgpu_status", webgpu_status);
++  payload.Set("software_fallback", software_fallback);
++  payload.Set("decode_10bit", decode_10bit);
++  payload.Set("encode_10bit", encode_10bit);
++  payload.Set("dmabuf_modifiers", dmabuf_modifiers);
++  payload.Set("codecs_decode",
++              base::JoinString(
++                  std::vector<std::string>(dec_codecs.begin(), dec_codecs.end()),
++                  ","));
++  payload.Set("codecs_encode",
++              base::JoinString(
++                  std::vector<std::string>(enc_codecs.begin(), enc_codecs.end()),
++                  ","));
++
++  const char* env_url = std::getenv("VULCANIUM_TELEMETRY_URL");
++  const GURL endpoint(
++      (env_url && *env_url)
++          ? env_url
++          : "https://vulcanium.lumexren.workers.dev/v1/report");
++  if (!endpoint.is_valid()) {
++    return;
++  }
++
++  const base::FilePath disabled_path =
++      GetVulcaniumDir("XDG_CONFIG_HOME", ".config")
++          .Append("telemetry_disabled");
++  const uint32_t active_vendor_id = active.vendor_id;
++  base::ThreadPool::PostTaskAndReplyWithResult(
++      FROM_HERE, {base::MayBlock(), base::TaskPriority::BEST_EFFORT},
++      base::BindOnce(
++          [](base::DictValue payload_arg,
++             base::FilePath last_sent_arg,
++             base::FilePath disabled_arg,
++             std::string dedup_key_arg,
++             uint32_t vendor_id_arg) -> std::optional<std::string> {
++            if (base::PathExists(disabled_arg)) {
++              return std::nullopt;
++            }
++            std::string last_sent;
++            if (base::ReadFileToString(last_sent_arg, &last_sent)) {
++              base::TrimWhitespaceASCII(last_sent, base::TRIM_ALL, &last_sent);
++              if (last_sent == dedup_key_arg) {
++                return std::nullopt;
++              }
++            }
++            const auto& env = features::GetVulcaniumLinuxEnv();
++            payload_arg.Set("client_id", GetOrCreateVulcaniumClientId());
++            payload_arg.Set("distro", env.distro);
++            payload_arg.Set("kernel", env.kernel);
++            payload_arg.Set("session_type", env.session_type);
++            payload_arg.Set("compositor", env.compositor);
++            payload_arg.Set("wayland_hdr", env.wayland_hdr);
++            payload_arg.Set(
++                "wayland_explicit_sync",
++                features::DetectVulcaniumWaylandExplicitSync(env,
++                                                             vendor_id_arg));
++            return base::WriteJson(payload_arg);
++          },
++          std::move(payload), last_sent_path, disabled_path, dedup_key,
++          active_vendor_id),
++      base::BindOnce(
++          [](GURL endpoint_arg,
++             base::FilePath cache_dir_arg,
++             base::FilePath last_sent_arg,
++             std::string dedup_key_arg,
++             std::optional<std::string> json_body) {
++            if (!json_body.has_value() ||
++                !base::FeatureList::IsEnabled(features::kVulcaniumTelemetry) ||
++                !g_browser_process ||
++                !g_browser_process->shared_url_loader_factory()) {
++              return;
++            }
++            auto request = std::make_unique<network::ResourceRequest>();
++            request->url = std::move(endpoint_arg);
++            request->method = "POST";
++            request->credentials_mode = network::mojom::CredentialsMode::kOmit;
++            request->load_flags =
++                net::LOAD_DO_NOT_SAVE_COOKIES | net::LOAD_DISABLE_CACHE;
++            request->headers.SetHeader("X-Vulcanium-Client",
++                                       "vulcanium-telemetry/2");
++
++            constexpr net::NetworkTrafficAnnotationTag kTrafficAnnotation =
++                net::DefineNetworkTrafficAnnotation("vulcanium_gpu_telemetry",
++                                                    R"(
++        semantics {
++          sender: "Vulcanium GPU Telemetry"
++          description:
++            "Sends anonymous GPU, driver, and Vulkan capability metadata once "
++            "per browser or driver update when chrome://flags/#vulcanium-telemetry "
++            "is enabled."
++          trigger: "Browser startup when GPU/driver/version changes."
++          data: "GPU vendor/device IDs, driver version, Vulkan/codec caps."
++          destination: OTHER
++        }
++        policy {
++          cookies_allowed: NO
++          setting: "Controlled by chrome://flags/#vulcanium-telemetry."
++        })");
++
++            auto loader = network::SimpleURLLoader::Create(std::move(request),
++                                                           kTrafficAnnotation);
++            loader->AttachStringForUpload(*json_body, "application/json");
++            loader->SetTimeoutDuration(base::Seconds(10));
++            auto* loader_ptr = loader.get();
++            loader_ptr->DownloadToString(
++                g_browser_process->shared_url_loader_factory().get(),
++                base::BindOnce(
++                    [](std::unique_ptr<network::SimpleURLLoader> owned_loader,
++                       base::FilePath cache_dir_inner,
++                       base::FilePath last_sent_inner,
++                       std::string dedup_key_inner,
++                       std::optional<std::string> response_body) {
++                      if (response_body.has_value()) {
++                        base::ThreadPool::PostTask(
++                            FROM_HERE,
++                            {base::MayBlock(), base::TaskPriority::BEST_EFFORT},
++                            base::BindOnce(
++                                [](base::FilePath dir,
++                                   base::FilePath path,
++                                   std::string key) {
++                                  base::CreateDirectory(dir);
++                                  base::WriteFile(path, key + "\n");
++                                },
++                                std::move(cache_dir_inner),
++                                std::move(last_sent_inner),
++                                std::move(dedup_key_inner)));
++                      }
++                      VLOG(1) << "VulcaniumTelemetry: upload "
++                              << (response_body.has_value() ? "succeeded"
++                                                            : "skipped/failed");
++                    },
++                    std::move(loader), std::move(cache_dir_arg),
++                    std::move(last_sent_arg), std::move(dedup_key_arg)),
++                4096);
++          },
++          endpoint, cache_dir, last_sent_path, dedup_key));
++}
++
++void ScheduleVulcaniumTelemetry() {
++  if (!base::FeatureList::IsEnabled(features::kVulcaniumTelemetry)) {
++    return;
++  }
++  static bool scheduled = false;
++  if (scheduled) {
++    return;
++  }
++  scheduled = true;
++  const char* env_url = std::getenv("VULCANIUM_TELEMETRY_URL");
++  const base::TimeDelta delay =
++      (env_url && *env_url) ? base::Seconds(2) : base::Seconds(15);
++  base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++      FROM_HERE, base::BindOnce(&SendVulcaniumTelemetryAttempt, 1), delay);
++}
++#endif  // BUILDFLAG(IS_LINUX)
++
+ }  // namespace
+ 
+ void ShowBadFlagsPrompt(content::WebContents* web_contents) {
++#if BUILDFLAG(IS_LINUX)
++  MaybeShowVulcaniumTelemetryNotice(web_contents);
++  ScheduleVulcaniumTelemetry();
++#endif
+ // On Android, ShowBadFlagsPrompt doesn't show the warning notification
+ // for flags which are not available in about:flags.
+ #if !BUILDFLAG(IS_ANDROID)
+--- a/content/browser/gpu/gpu_internals_ui.cc
++++ b/content/browser/gpu/gpu_internals_ui.cc
+@@ -41,6 +41,7 @@
+ #include "content/public/common/url_constants.h"
+ #include "gpu/config/device_perf_info.h"
+ #include "gpu/config/gpu_feature_type.h"
++#include "gpu/config/gpu_finch_features.h"
+ #include "gpu/config/gpu_info.h"
+ #include "gpu/config/gpu_lists_version.h"
+ #include "gpu/config/gpu_preferences.h"
+@@ -799,6 +800,32 @@
+     workarounds.Append(workaround);
+   feature_status.Set("workarounds", std::move(workarounds));
+   gpu_info_val.Set("featureStatus", std::move(feature_status));
++  gpu_info_val.Set(
++      "vulcaniumTelemetryEnabled",
++      base::FeatureList::IsEnabled(features::kVulcaniumTelemetry));
++#if BUILDFLAG(IS_LINUX)
++  {
++    const auto& env = features::GetVulcaniumLinuxEnv();
++    const auto& active = gpu_info.active_gpu();
++    base::DictValue venv;
++    venv.Set("distro", env.distro);
++    venv.Set("kernel", env.kernel);
++    venv.Set("sessionType", env.session_type);
++    venv.Set("compositor", env.compositor);
++    venv.Set(
++        "waylandExplicitSync",
++        features::DetectVulcaniumWaylandExplicitSync(env, active.vendor_id));
++    venv.Set("nvidiaMajor", active.vendor_id == 0x10de ? env.nvidia_major : 0);
++    venv.Set("waylandHdr", env.wayland_hdr);
++    venv.Set("driverVendor",
++             features::DetectVulcaniumDriverVendor(active.vendor_id,
++                                                   active.driver_vendor));
++    venv.Set("driverVersion", active.driver_version);
++    venv.Set("gpuVendor", base::StringPrintf("0x%04x", active.vendor_id));
++    venv.Set("gpuDevice", base::StringPrintf("0x%04x", active.device_id));
++    gpu_info_val.Set("vulcaniumEnv", std::move(venv));
++  }
++#endif
+   if (!GpuDataManagerImpl::GetInstance()->IsGpuProcessUsingHardwareGpu()) {
+     const gpu::GPUInfo gpu_info_for_hardware_gpu =
+         GpuDataManagerImpl::GetInstance()->GetGPUInfoForHardwareGpu();
+--- a/chrome/browser/ui/webui/settings/about_handler.h
++++ b/chrome/browser/ui/webui/settings/about_handler.h
+@@ -78,4 +78,10 @@
+   // Opens the help page. |args| must be empty.
+   void HandleOpenHelpPage(const base::ListValue& args);
+ 
++#if BUILDFLAG(IS_LINUX)
++  void HandleGetVulcaniumTelemetryEnabled(const base::ListValue& args);
++  void OnGotVulcaniumTelemetryEnabled(std::string callback_id, bool enabled);
++  void HandleSetVulcaniumTelemetryEnabled(const base::ListValue& args);
++#endif
++
+ #if BUILDFLAG(IS_CHROMEOS)
+--- a/chrome/browser/ui/webui/settings/about_handler.cc
++++ b/chrome/browser/ui/webui/settings/about_handler.cc
+@@ -8,5 +8,6 @@
+ #include <stddef.h>
+ 
++#include <cstdlib>
+ #include <limits>
+ #include <string>
+ #include <string_view>
+@@ -47,6 +48,7 @@
+ #include "content/public/browser/web_contents.h"
+ #include "content/public/browser/web_ui.h"
+ #include "content/public/browser/web_ui_data_source.h"
++#include "gpu/config/gpu_finch_features.h"
+ #include "ui/base/l10n/l10n_util.h"
+ #include "v8/include/v8-version-string.h"
+ 
+@@ -314,4 +316,14 @@
+   web_ui()->RegisterMessageCallback(
+       "openHelpPage", base::BindRepeating(&AboutHandler::HandleOpenHelpPage,
+                                           base::Unretained(this)));
++#if BUILDFLAG(IS_LINUX)
++  web_ui()->RegisterMessageCallback(
++      "getVulcaniumTelemetryEnabled",
++      base::BindRepeating(&AboutHandler::HandleGetVulcaniumTelemetryEnabled,
++                          base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "setVulcaniumTelemetryEnabled",
++      base::BindRepeating(&AboutHandler::HandleSetVulcaniumTelemetryEnabled,
++                          base::Unretained(this)));
++#endif
+ #if BUILDFLAG(IS_CHROMEOS)
+@@ -983,4 +995,60 @@
+ }
+ #endif  // BUILDFLAG(IS_CHROMEOS)
+ 
++#if BUILDFLAG(IS_LINUX)
++namespace {
++base::FilePath GetVulcaniumConfigDir() {
++  if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg && *xdg) {
++    return base::FilePath(xdg).Append("vulcanium");
++  }
++  if (const char* home = std::getenv("HOME"); home && *home) {
++    return base::FilePath(home).Append(".config").Append("vulcanium");
++  }
++  return base::FilePath("/tmp").Append("vulcanium");
++}
++}  // namespace
++
++void AboutHandler::HandleGetVulcaniumTelemetryEnabled(
++    const base::ListValue& args) {
++  AllowJavascript();
++  const std::string& callback_id = args[0].GetString();
++  if (!base::FeatureList::IsEnabled(features::kVulcaniumTelemetry)) {
++    ResolveJavascriptCallback(base::Value(callback_id), base::Value(false));
++    return;
++  }
++  const base::FilePath disabled_path =
++      GetVulcaniumConfigDir().Append("telemetry_disabled");
++  base::ThreadPool::PostTaskAndReplyWithResult(
++      FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
++      base::BindOnce([](base::FilePath path) { return !base::PathExists(path); },
++                     disabled_path),
++      base::BindOnce(&AboutHandler::OnGotVulcaniumTelemetryEnabled,
++                     weak_factory_.GetWeakPtr(), callback_id));
++}
++
++void AboutHandler::OnGotVulcaniumTelemetryEnabled(std::string callback_id,
++                                                   bool enabled) {
++  ResolveJavascriptCallback(base::Value(callback_id), base::Value(enabled));
++}
++
++void AboutHandler::HandleSetVulcaniumTelemetryEnabled(
++    const base::ListValue& args) {
++  const bool enabled = args[0].GetBool();
++  const base::FilePath config_dir = GetVulcaniumConfigDir();
++  const base::FilePath disabled_path = config_dir.Append("telemetry_disabled");
++  base::ThreadPool::PostTask(
++      FROM_HERE, {base::MayBlock(), base::TaskPriority::BEST_EFFORT},
++      base::BindOnce(
++          [](base::FilePath dir, base::FilePath path, bool enable) {
++            if (enable) {
++              base::DeleteFile(path);
++            } else {
++              base::CreateDirectory(dir);
++              base::WriteFile(path, "1\n");
++            }
++          },
++          config_dir, disabled_path, enabled));
++}
++#endif  // BUILDFLAG(IS_LINUX)
++
+ }  // namespace settings
+--- a/chrome/browser/resources/settings/about_page/about_page_browser_proxy.ts
++++ b/chrome/browser/resources/settings/about_page/about_page_browser_proxy.ts
+@@ -7,5 +7,9 @@
+  * the browser.
+  */
+ 
++// <if expr="is_linux">
++import {sendWithPromise} from 'chrome://resources/js/cr.js';
++// </if>
++
+ /**
+  * Enumeration of all possible update statuses. The string literals must match
+@@ -58,4 +62,9 @@
+   /** Opens the help page. */
+   openHelpPage(): void;
+ 
++  // <if expr="is_linux">
++  getVulcaniumTelemetryEnabled(): Promise<boolean>;
++  setVulcaniumTelemetryEnabled(enabled: boolean): void;
++  // </if>
++
+   // <if expr="_google_chrome">
+@@ -94,5 +103,15 @@
+   openHelpPage() {
+     chrome.send('openHelpPage');
+   }
++
++  // <if expr="is_linux">
++  getVulcaniumTelemetryEnabled() {
++    return sendWithPromise<boolean>('getVulcaniumTelemetryEnabled');
++  }
++
++  setVulcaniumTelemetryEnabled(enabled: boolean) {
++    chrome.send('setVulcaniumTelemetryEnabled', [enabled]);
++  }
++  // </if>
+ 
+   // <if expr="_google_chrome">
+--- a/chrome/browser/resources/settings/about_page/about_page.ts
++++ b/chrome/browser/resources/settings/about_page/about_page.ts
+@@ -16,5 +16,8 @@
+ import 'chrome://resources/cr_elements/cr_icon/cr_icon.js';
+ import 'chrome://resources/cr_elements/cr_link_row/cr_link_row.js';
+ import 'chrome://resources/cr_elements/icons.html.js';
++// <if expr="is_linux">
++import 'chrome://resources/cr_elements/cr_toggle/cr_toggle.js';
++// </if>
+ 
+ import {PrefServiceObserverMixinLit} from '/shared/settings/prefs2/pref_service_observer_mixin_lit.js';
+@@ -95,6 +98,10 @@
+       // <if expr="_google_chrome">
+       feedbackAllowedPref_: {type: Object},
+       // </if>
++
++      // <if expr="is_linux">
++      vulcaniumTelemetryEnabled_: {type: Boolean},
++      // </if>
+     };
+   }
+ 
+@@ -132,6 +139,10 @@
+       chrome.settingsPrivate.PrefObject<boolean>|undefined;
+   // </if>
+ 
++  // <if expr="is_linux">
++  protected accessor vulcaniumTelemetryEnabled_: boolean = true;
++  // </if>
++
+   private aboutBrowserProxy_: AboutPageBrowserProxy =
+       AboutPageBrowserProxyImpl.getInstance();
+ 
+@@ -148,5 +159,11 @@
+     // <if expr="_google_chrome">
+     this.mirrorPref('feedback_allowed', 'feedbackAllowedPref_');
+     // </if>
++
++    // <if expr="is_linux">
++    this.aboutBrowserProxy_.getVulcaniumTelemetryEnabled().then(enabled => {
++      this.vulcaniumTelemetryEnabled_ = enabled;
++    });
++    // </if>
+   }
+ 
+@@ -349,4 +366,11 @@
+   }
+   // </if>
+ 
++  // <if expr="is_linux">
++  protected onVulcaniumTelemetryChange_(e: CustomEvent<boolean>) {
++    this.vulcaniumTelemetryEnabled_ = e.detail;
++    this.aboutBrowserProxy_.setVulcaniumTelemetryEnabled(e.detail);
++  }
++  // </if>
++
+   // <if expr="not is_chromeos">
+--- a/chrome/browser/resources/settings/about_page/about_page_action_rows.html.ts
++++ b/chrome/browser/resources/settings/about_page/about_page_action_rows.html.ts
+@@ -36,4 +36,22 @@
++<if expr="is_linux">
++  <div class="cr-row two-line hr" id="vulcaniumTelemetryRow">
++    <div class="flex cr-padded-text">
++      <div>Vulcanium Telemetry</div>
++      <div class="secondary">
++        Send anonymous GPU, driver, and Vulkan info once per update.
++        <a href="https://vulcanium.lumexren.workers.dev" target="_blank">
++          Hardware Compatibility
++        </a>
++      </div>
++    </div>
++    <cr-toggle id="vulcaniumTelemetryToggle"
++        aria-label="Vulcanium Telemetry"
++        ?checked="${this.vulcaniumTelemetryEnabled_}"
++        @change="${this.onVulcaniumTelemetryChange_}">
++    </cr-toggle>
++  </div>
++</if>
+ <if expr="_google_chrome">
+ ${this.shouldShowReportIssue_() ? html`
+   <cr-link-row class="hr" id="reportIssue" @click="${this.onReportIssueClick_}"
+       label="$i18n{aboutReportAnIssue}" external>

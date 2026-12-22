@@ -54,87 +54,128 @@
  }
  
  bool VulkanImage::InitializeWithExternalMemoryAndModifiers(
-@@ -135,29 +139,74 @@
-   vkGetPhysicalDeviceFormatProperties2(physical_device, format, &format_props);
- 
+@@ -135,42 +139,80 @@
+-  // Query all supported format modifiers.
+-  VkDrmFormatModifierPropertiesListEXT modifier_props_list = {
+-      .sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT,
+-  };
+-  VkFormatProperties2 format_props = {
+-      .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
+-      .pNext = &modifier_props_list,
+-  };
+-  vkGetPhysicalDeviceFormatProperties2(physical_device, format, &format_props);
+-
+-  std::vector<VkDrmFormatModifierPropertiesEXT> props_vector;
+-  props_vector.resize(modifier_props_list.drmFormatModifierCount);
+-  modifier_props_list.pDrmFormatModifierProperties = props_vector.data();
+-  vkGetPhysicalDeviceFormatProperties2(physical_device, format, &format_props);
+-
 -  // Call GetImageFormatProperties with every modifier and filter the list
 -  // down to those that we know work.
-+  // Intersect device-supported modifiers with the caller's list BEFORE
-+  // querying vkGetPhysicalDeviceImageFormatProperties2 so we don't probe
-+  // dozens of unused modifiers on every allocation.
-   std::erase_if(props_vector, [&](const VkDrmFormatModifierPropertiesEXT& p) {
-+    return !std::ranges::contains(modifiers, p.drmFormatModifier);
-+  });
-+  if (props_vector.empty()) {
-+    return false;
-+  }
-+
-+  // Filter down to modifiers that support DMA-BUF export, caching results
-+  // per (physical_device, format, usage, flags, modifier).
-+  using ExportCacheKey = std::tuple<VkPhysicalDevice,
-+                                    VkFormat,
-+                                    VkImageUsageFlags,
-+                                    VkImageCreateFlags,
-+                                    uint64_t>;
-+  static base::NoDestructor<base::Lock> export_cache_lock;
-+  static base::NoDestructor<std::map<ExportCacheKey, bool>> export_cache;
-+
-+  std::erase_if(props_vector, [&](const VkDrmFormatModifierPropertiesEXT& p) {
-+    const ExportCacheKey key{physical_device, format, usage, flags,
-+                             p.drmFormatModifier};
-+    {
-+      base::AutoLock lock(*export_cache_lock);
-+      auto it = export_cache->find(key);
-+      if (it != export_cache->end()) {
-+        return !it->second;
-+      }
-+    }
-+
-     VkPhysicalDeviceImageDrmFormatModifierInfoEXT mod_info = {
-         .sType =
-             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT,
-         .drmFormatModifier = p.drmFormatModifier,
-         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
-     };
-+    VkPhysicalDeviceExternalImageFormatInfo ext_fmt_info = {
-+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
-+        .pNext = &mod_info,
-+        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
-+    };
-     VkPhysicalDeviceImageFormatInfo2 format_info = {
-         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+-  std::erase_if(props_vector, [&](const VkDrmFormatModifierPropertiesEXT& p) {
+-    VkPhysicalDeviceImageDrmFormatModifierInfoEXT mod_info = {
+-        .sType =
+-            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT,
+-        .drmFormatModifier = p.drmFormatModifier,
+-        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+-    };
+-    VkPhysicalDeviceImageFormatInfo2 format_info = {
+-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
 -        .pNext = &mod_info,
-+        .pNext = &ext_fmt_info,
-         .format = format,
-         .type = VK_IMAGE_TYPE_2D,
-         .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
-         .usage = usage,
-         .flags = flags,
-     };
-+    VkExternalImageFormatProperties ext_props = {
-+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES,
-+    };
-     VkImageFormatProperties2 format_props = {
-         .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
-+        .pNext = &ext_props,
-     };
-     auto result = vkGetPhysicalDeviceImageFormatProperties2(
+-        .format = format,
+-        .type = VK_IMAGE_TYPE_2D,
+-        .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+-        .usage = usage,
+-        .flags = flags,
+-    };
+-    VkImageFormatProperties2 format_props = {
+-        .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
+-    };
+-    auto result = vkGetPhysicalDeviceImageFormatProperties2(
 -        physical_device, &format_info, &format_props);
 -    return result != VK_SUCCESS;
-+        physical_device, &format_info, &format_props);
-+    const bool exportable =
-+        result == VK_SUCCESS &&
-+        (ext_props.externalMemoryProperties.externalMemoryFeatures &
-+         VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) != 0;
-+    {
-+      base::AutoLock lock(*export_cache_lock);
-+      export_cache->emplace(key, exportable);
+-  });
++  // Cache the full list of DMA-BUF-exportable modifiers per
++  // (physical_device, format, usage, flags) so subsequent allocations avoid
++  // querying vkGetPhysicalDeviceFormatProperties2 and per-modifier locks.
++  using ExportListKey = std::tuple<VkPhysicalDevice,
++                                   VkFormat,
++                                   VkImageUsageFlags,
++                                   VkImageCreateFlags>;
++  static base::NoDestructor<base::Lock> export_cache_lock;
++  static base::NoDestructor<
++      std::map<ExportListKey, std::vector<VkDrmFormatModifierPropertiesEXT>>>
++      export_cache;
++
++  const ExportListKey cache_key{physical_device, format, usage, flags};
++  std::vector<VkDrmFormatModifierPropertiesEXT> props_vector;
++  {
++    base::AutoLock lock(*export_cache_lock);
++    auto it = export_cache->find(cache_key);
++    if (it != export_cache->end()) {
++      props_vector = it->second;
 +    }
-+    return !exportable;
-   });
++  }
++  if (props_vector.empty()) {
++    // Query all supported format modifiers.
++    VkDrmFormatModifierPropertiesListEXT modifier_props_list = {
++        .sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT,
++    };
++    VkFormatProperties2 format_props = {
++        .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
++        .pNext = &modifier_props_list,
++    };
++    vkGetPhysicalDeviceFormatProperties2(physical_device, format,
++                                         &format_props);
++
++    props_vector.resize(modifier_props_list.drmFormatModifierCount);
++    modifier_props_list.pDrmFormatModifierProperties = props_vector.data();
++    vkGetPhysicalDeviceFormatProperties2(physical_device, format,
++                                         &format_props);
++
++    std::erase_if(props_vector, [&](const VkDrmFormatModifierPropertiesEXT& p) {
++      VkPhysicalDeviceImageDrmFormatModifierInfoEXT mod_info = {
++          .sType =
++              VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT,
++          .drmFormatModifier = p.drmFormatModifier,
++          .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++      };
++      VkPhysicalDeviceExternalImageFormatInfo ext_fmt_info = {
++          .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
++          .pNext = &mod_info,
++          .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++      };
++      VkPhysicalDeviceImageFormatInfo2 format_info = {
++          .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
++          .pNext = &ext_fmt_info,
++          .format = format,
++          .type = VK_IMAGE_TYPE_2D,
++          .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
++          .usage = usage,
++          .flags = flags,
++      };
++      VkExternalImageFormatProperties ext_props = {
++          .sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES,
++      };
++      VkImageFormatProperties2 img_format_props = {
++          .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
++          .pNext = &ext_props,
++      };
++      auto result = vkGetPhysicalDeviceImageFormatProperties2(
++          physical_device, &format_info, &img_format_props);
++      return result != VK_SUCCESS ||
++             (ext_props.externalMemoryProperties.externalMemoryFeatures &
++              VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) == 0;
++    });
++    base::AutoLock lock(*export_cache_lock);
++    export_cache->emplace(cache_key, props_vector);
++  }
++  std::erase_if(props_vector, [&](const VkDrmFormatModifierPropertiesEXT& p) {
++    return !std::ranges::contains(modifiers, p.drmFormatModifier);
++  });
    if (props_vector.empty())
      return false;
-@@ -207,20 +246,29 @@
+@@ -207,20 +249,29 @@
    DCHECK_LE(plane_count_, 3u);
  
    for (uint32_t i = 0; i < plane_count_; i++) {

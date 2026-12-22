@@ -1,0 +1,160 @@
+--- a/gpu/command_buffer/service/webgpu_decoder_impl.cc
++++ b/gpu/command_buffer/service/webgpu_decoder_impl.cc
+@@ -1523,7 +1523,7 @@
+       wgpu::FeatureName::SharedTextureMemoryIOSurface,
+       wgpu::FeatureName::SharedFenceMTLSharedEvent,
+ 
+-#if BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX)
+       wgpu::FeatureName::SharedTextureMemoryDmaBuf,
+       wgpu::FeatureName::SharedFenceSyncFD,
+ #endif
+--- a/media/gpu/chromeos/mailbox_video_frame_converter.cc
++++ b/media/gpu/chromeos/mailbox_video_frame_converter.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "media/gpu/chromeos/mailbox_video_frame_converter.h"
+ 
++#include "base/command_line.h"
+ #include "base/functional/bind.h"
+ #include "base/functional/callback_helpers.h"
+ #include "base/location.h"
+@@ -15,6 +16,7 @@
+ #include "components/viz/common/resources/shared_image_format.h"
+ #include "gpu/command_buffer/client/client_shared_image.h"
+ #include "gpu/command_buffer/common/shared_image_usage.h"
++#include "gpu/config/gpu_finch_features.h"
+ #include "gpu/ipc/service/gpu_channel.h"
+ #include "gpu/ipc/service/gpu_channel_shared_image_interface.h"
+ #include "media/base/format_utils.h"
+@@ -231,8 +233,13 @@
+   }
+ #if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX)
+   // If format is true multiplanar format, we prefer external sampler on
+-  // ChromeOS and Linux.
+-  if (si_format->is_multi_plane()) {
++  // ChromeOS and Linux. Under Skia Graphite on Linux, Dawn does not enable
++  // Vulkan YCbCr external samplers, so keep per-plane sampling so Graphite
++  // uses its multi-plane YUVA path (Plane0 R8 + Plane1 RG8 -> RGB) instead of
++  // sampling only Plane0 (Y) into the red channel.
++  if (si_format->is_multi_plane() &&
++      !features::IsSkiaGraphiteEnabled(
++          base::CommandLine::ForCurrentProcess())) {
+     si_format->SetPrefersExternalSampler();
+   }
+ #endif
+@@ -256,14 +263,14 @@
+     shared_image_usage |= gpu::SHARED_IMAGE_USAGE_SCANOUT;
+   }
+ 
+-#if BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX)
+   // These SharedImages might also be used for zero-copy import into WebGPU to
+   // serve as the sources of WebGPU reads (e.g., for video effects processing).
+   if (!shared_image_interface_->GetCapabilities()
+            .disable_webgpu_shared_images) {
+     shared_image_usage |= gpu::SHARED_IMAGE_USAGE_WEBGPU_READ;
+   }
+-#endif  // BUILDFLAG(IS_CHROMEOS)
++#endif  // BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX)
+ 
+   gfx::ColorSpace color_space = frame->ColorSpace();
+   // Set a default color space on the SharedImage if the frame color space is
+--- a/media/gfx/mappable_shared_image_video_frame_pool.cc
++++ b/media/gfx/mappable_shared_image_video_frame_pool.cc
+@@ -321,7 +321,12 @@
+     // Set prefers external sampler only for multiplanar formats on ozone based
+     // platforms.
+ #if BUILDFLAG(IS_OZONE)
+-  if (si_format.is_multi_plane()) {
++  if (si_format.is_multi_plane()
++#if BUILDFLAG(IS_LINUX)
++      && !features::IsSkiaGraphiteEnabled(
++             base::CommandLine::ForCurrentProcess())
++#endif
++  ) {
+     si_format.SetPrefersExternalSampler();
+   }
+ #endif
+--- a/media/capture/video/mappable_shared_image_utils.cc
++++ b/media/capture/video/mappable_shared_image_utils.cc
+@@ -4,8 +4,10 @@
+ 
+ #include "media/capture/video/mappable_shared_image_utils.h"
+ 
++#include "base/command_line.h"
+ #include "base/functional/callback_helpers.h"
+ #include "base/logging.h"
++#include "gpu/config/gpu_finch_features.h"
+ #include "media/capture/video/video_capture_gpu_channel_host.h"
+ 
+ namespace media {
+@@ -43,7 +45,14 @@
+   const auto si_usage = gpu::SHARED_IMAGE_USAGE_DISPLAY_READ;
+   auto multiplanar_si_format = viz::MultiPlaneFormat::kNV12;
+ #if BUILDFLAG(IS_OZONE)
++#if BUILDFLAG(IS_LINUX)
++  if (!features::IsSkiaGraphiteEnabled(
++          base::CommandLine::ForCurrentProcess())) {
++    multiplanar_si_format.SetPrefersExternalSampler();
++  }
++#else
+   multiplanar_si_format.SetPrefersExternalSampler();
++#endif
+ #endif
+   *out_shared_image = sii->CreateSharedImage(
+       {multiplanar_si_format, buffer_size, gfx::ColorSpace::CreateREC601(),
+--- a/third_party/blink/renderer/modules/webgpu/external_texture_helper.cc
++++ b/third_party/blink/renderer/modules/webgpu/external_texture_helper.cc
+@@ -283,9 +283,13 @@
+           gpu::SHARED_IMAGE_USAGE_WEBGPU_READ) &&
+       media_video_frame->shared_image()->GetGpuMemoryBufferType() !=
+           gfx::GpuMemoryBufferType::SHARED_MEMORY_BUFFER;
++  const bool is_nv12 = media_video_frame->format() == media::PIXEL_FORMAT_NV12;
++  const bool is_p010 =
++      media_video_frame->format() == media::PIXEL_FORMAT_P010LE &&
++      device->GetHandle().GetAdapter().HasFeature(
++          wgpu::FeatureName::MultiPlanarFormatP010);
+   const bool zero_copy =
+-      si_supports_zero_copy &&
+-      media_video_frame->format() == media::PIXEL_FORMAT_NV12 &&
++      si_supports_zero_copy && (is_nv12 || is_p010) &&
+       device_support_zero_copy &&
+       DstColorSpaceSupportedByZeroCopy(dst_predefined_color_space);
+ 
+@@ -302,11 +305,13 @@
+     }
+ 
+     wgpu::TextureViewDescriptor view_desc = {
+-        .format = wgpu::TextureFormat::R8Unorm,
++        .format = is_p010 ? wgpu::TextureFormat::R16Unorm
++                          : wgpu::TextureFormat::R8Unorm,
+         .aspect = wgpu::TextureAspect::Plane0Only};
+     wgpu::TextureView plane0 =
+         mailbox_texture->GetTexture().CreateView(&view_desc);
+-    view_desc.format = wgpu::TextureFormat::RG8Unorm;
++    view_desc.format = is_p010 ? wgpu::TextureFormat::RG16Unorm
++                               : wgpu::TextureFormat::RG8Unorm;
+     view_desc.aspect = wgpu::TextureAspect::Plane1Only;
+     wgpu::TextureView plane1 =
+         mailbox_texture->GetTexture().CreateView(&view_desc);
+--- a/gpu/command_buffer/service/shared_image/ozone_image_backing_factory.cc
++++ b/gpu/command_buffer/service/shared_image/ozone_image_backing_factory.cc
+@@ -372,7 +372,7 @@
+ }
+ 
+ bool OzoneImageBackingFactory::CanImportNativePixmapToWebGPU() {
+-#if BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX)
+   // Safe to always return true here, as it's not possible to create a WebGPU
+   // adapter that doesn't support importing native pixmaps:
+   // https://source.ch40m1um.qjz9zk/chromium/chromium/src/+/main:gpu/command_buffer/service/webgpu_decoder_impl.cc;drc=daed597d580d450d36578c0cc53b4f72d3b507da;l=1291
+@@ -396,7 +396,7 @@
+ }
+ 
+ bool OzoneImageBackingFactory::CanWebGPUSynchronizeGpuFence() {
+-#if BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX)
+   // Dawn always use sync files on ChromeOS so it's safe to unconditionally
+   // return true here.
+   return true;

@@ -44,17 +44,6 @@
        wgpu::FeatureName::RenderPassRenderArea,
        wgpu::FeatureName::OpaqueYCbCrAndroidForExternalTexture,
  
---- a/gpu/command_buffer/service/webgpu_decoder_impl.cc
-+++ b/gpu/command_buffer/service/webgpu_decoder_impl.cc
-@@ -1523,7 +1523,7 @@
-       wgpu::FeatureName::SharedTextureMemoryIOSurface,
-       wgpu::FeatureName::SharedFenceMTLSharedEvent,
- 
--#if BUILDFLAG(IS_CHROMEOS)
-+#if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX)
-       wgpu::FeatureName::SharedTextureMemoryDmaBuf,
-       wgpu::FeatureName::SharedFenceSyncFD,
- #endif
 --- a/gpu/config/gpu_finch_features.cc
 +++ b/gpu/config/gpu_finch_features.cc
 @@ -433,7 +433,7 @@
@@ -77,40 +66,6 @@
    return IsUsingVulkan();
  #elif BUILDFLAG(IS_WIN) && defined(ARCH_CPU_ARM64)
    // Graphite on Windows ARM requires further research.
---- a/media/gpu/chromeos/mailbox_video_frame_converter.cc
-+++ b/media/gpu/chromeos/mailbox_video_frame_converter.cc
-@@ -4,6 +4,7 @@
- 
- #include "media/gpu/chromeos/mailbox_video_frame_converter.h"
- 
-+#include "base/command_line.h"
- #include "base/functional/bind.h"
- #include "base/functional/callback_helpers.h"
- #include "base/location.h"
-@@ -15,6 +16,7 @@
- #include "components/viz/common/resources/shared_image_format.h"
- #include "gpu/command_buffer/client/client_shared_image.h"
- #include "gpu/command_buffer/common/shared_image_usage.h"
-+#include "gpu/config/gpu_finch_features.h"
- #include "gpu/ipc/service/gpu_channel.h"
- #include "gpu/ipc/service/gpu_channel_shared_image_interface.h"
- #include "media/base/format_utils.h"
-@@ -231,8 +233,13 @@
-   }
- #if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX)
-   // If format is true multiplanar format, we prefer external sampler on
--  // ChromeOS and Linux.
--  if (si_format->is_multi_plane()) {
-+  // ChromeOS and Linux. Under Skia Graphite on Linux, Dawn does not enable
-+  // Vulkan YCbCr external samplers, so keep per-plane sampling so Graphite
-+  // uses its multi-plane YUVA path (Plane0 R8 + Plane1 RG8 -> RGB) instead of
-+  // sampling only Plane0 (Y) into the red channel.
-+  if (si_format->is_multi_plane() &&
-+      !features::IsSkiaGraphiteEnabled(
-+          base::CommandLine::ForCurrentProcess())) {
-     si_format->SetPrefersExternalSampler();
-   }
- #endif
 --- a/content/browser/gpu/compositor_util.cc
 +++ b/content/browser/gpu/compositor_util.cc
 @@ -230,23 +230,39 @@
@@ -171,13 +126,12 @@
  #endif  // GPU_IPC_SERVICE_GPU_INIT_H_
 --- a/gpu/ipc/service/gpu_init.cc
 +++ b/gpu/ipc/service/gpu_init.cc
-@@ -8,10 +8,12 @@
+@@ -8,9 +8,11 @@
  #include <cstring>
  #include <optional>
  #include <string>
 +#include <vector>
  
- #include "base/android/android_info.h"
  #include "base/base_paths.h"
  #include "base/command_line.h"
 +#include "base/compiler_specific.h"
@@ -435,7 +389,7 @@
  // static
  std::unique_ptr<GpuInit> GpuInit::Create() {
    if (base::FeatureList::IsEnabled(features::kGpuInitOptimization)) {
-@@ -1041,26 +1272,28 @@
+@@ -1041,28 +1272,30 @@
    [[maybe_unused]] auto* factory =
        ui::OzonePlatform::GetInstance()->GetSurfaceFactoryOzone();
    bool filter_set = false;
@@ -539,7 +493,13 @@
      EnableFeature(Feature::TransientAttachments);
 --- a/third_party/dawn/src/dawn/native/vulkan/SharedTextureMemoryVk.cpp
 +++ b/third_party/dawn/src/dawn/native/vulkan/SharedTextureMemoryVk.cpp
-@@ -84,6 +84,8 @@
+@@ -81,10 +81,14 @@
+ constexpr auto kDrmFormatABGR8888 =
+     DrmFourccCode('A', 'B', '2', '4'); /* [31:0] A:B:G:R 8:8:8:8 little endian */
++constexpr auto kDrmFormatXBGR2101010 =
++    DrmFourccCode('X', 'B', '3', '0'); /* [31:0] x:B:G:R 2:10:10:10 little endian */
+ constexpr auto kDrmFormatABGR2101010 =
+     DrmFourccCode('A', 'B', '3', '0'); /* [31:0] A:B:G:R 2:10:10:10 little endian */
  constexpr auto kDrmFormatABGR16161616F =
      DrmFourccCode('A', 'B', '4', 'H'); /* [63:0] A:B:G:R 16:16:16:16 little endian */
  constexpr auto kDrmFormatNV12 = DrmFourccCode('N', 'V', '1', '2'); /* 2x2 subsampled Cr:Cb plane */
@@ -548,7 +508,13 @@
  
  [[maybe_unused]] ResultOrValError<wgpu::TextureFormat> FormatFromDrmFormat(uint32_t drmFormat) {
      switch (drmFormat) {
-@@ -103,6 +105,8 @@
+@@ -100,11 +104,14 @@
+         case kDrmFormatABGR8888:
+             return wgpu::TextureFormat::RGBA8Unorm;
++        case kDrmFormatXBGR2101010:
+         case kDrmFormatABGR2101010:
+             return wgpu::TextureFormat::RGB10A2Unorm;
+         case kDrmFormatABGR16161616F:
              return wgpu::TextureFormat::RGBA16Float;
          case kDrmFormatNV12:
              return wgpu::TextureFormat::R8BG8Biplanar420Unorm;
@@ -689,7 +655,7 @@
        factory->SupportsDrmModifiersFilter()) {
      CHECK(!filter_set);
      DCHECK(params.vulkan_implementation &&
-@@ -93,14 +103,6 @@
+@@ -93,15 +103,7 @@
      filter_set = true;
    }
  #endif  // BUILDFLAG(ENABLE_VULKAN)
@@ -705,47 +671,3 @@
  
  } // namespace gpu::gpu_init_internal
  
---- a/media/gfx/mappable_shared_image_video_frame_pool.cc
-+++ b/media/gfx/mappable_shared_image_video_frame_pool.cc
-@@ -321,7 +321,12 @@
-     // Set prefers external sampler only for multiplanar formats on ozone based
-     // platforms.
- #if BUILDFLAG(IS_OZONE)
--  if (si_format.is_multi_plane()) {
-+  if (si_format.is_multi_plane()
-+#if BUILDFLAG(IS_LINUX)
-+      && !features::IsSkiaGraphiteEnabled(
-+             base::CommandLine::ForCurrentProcess())
-+#endif
-+  ) {
-     si_format.SetPrefersExternalSampler();
-   }
- #endif
---- a/media/capture/video/mappable_shared_image_utils.cc
-+++ b/media/capture/video/mappable_shared_image_utils.cc
-@@ -4,8 +4,10 @@
- 
- #include "media/capture/video/mappable_shared_image_utils.h"
- 
-+#include "base/command_line.h"
- #include "base/functional/callback_helpers.h"
- #include "base/logging.h"
-+#include "gpu/config/gpu_finch_features.h"
- #include "media/capture/video/video_capture_gpu_channel_host.h"
- 
- namespace media {
-@@ -43,7 +45,14 @@
-   const auto si_usage = gpu::SHARED_IMAGE_USAGE_DISPLAY_READ;
-   auto multiplanar_si_format = viz::MultiPlaneFormat::kNV12;
- #if BUILDFLAG(IS_OZONE)
-+#if BUILDFLAG(IS_LINUX)
-+  if (!features::IsSkiaGraphiteEnabled(
-+          base::CommandLine::ForCurrentProcess())) {
-+    multiplanar_si_format.SetPrefersExternalSampler();
-+  }
-+#else
-   multiplanar_si_format.SetPrefersExternalSampler();
-+#endif
- #endif
-   *out_shared_image = sii->CreateSharedImage(
-       {multiplanar_si_format, buffer_size, gfx::ColorSpace::CreateREC601(),

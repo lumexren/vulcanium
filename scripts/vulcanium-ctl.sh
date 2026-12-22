@@ -4,6 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SRC_DIR="${SRCDEST:-${ROOT_DIR}/src}"
 BUILD_ROOT="${ROOT_DIR}/build"
+SHARED_DIR="${BUILD_ROOT}/shared"
 RELEASE_CONF="/tmp/makepkg-release.conf"
 ALL_VARIANTS=(vulcanium ungoogled-vulcanium helcanium)
 ALL_AUR_PKGS=(vulcanium vulcanium-bin ungoogled-vulcanium ungoogled-vulcanium-bin helcanium helcanium-bin)
@@ -14,14 +15,17 @@ Usage: scripts/vulcanium-ctl.sh <command> [args]
 
 Commands:
   stage [variant|all]                    Stage build/{variant}/ dirs, symlinks, PKGBUILDs & makepkg-release.conf
-  prepare [variant|all]                  Stage and run `makepkg -Co --noconfirm` (extract & patch check)
+  sync-shared                            Populate build/shared/ once (Chromium, launcher, crubit, helium-dl-cache)
+  prepare [variant|all]                  Stage, sync-shared, and run `makepkg -Co --noconfirm` (CoW reflink + patches)
   build [variant|all] [--incremental]    Sequential portable .pkg.tar.zst build (`-e`, or `-e -f` with --incremental)
+  dedup                                  Deduplicate identical source files across build/{shared,*} via Btrfs FIDEDUPERANGE
   test [--ganesh|--graphite|--both] [bin]
                                          Run 30-frame WebGPU + WebCodecs H.264 HW encode/decode test under Wayland
   aur-sync                               Update aur/*-bin PKGBUILDs with built .pkg.tar.zst sha256sums & regen .SRCINFO
   aur-push [commit-msg]                  Push all 6 AUR repos and verify live versions via AUR RPC v5
   check-upstream                         Query upstream Chromium/ungoogled-chromium/Helium revisions
-  clean                                  Remove build/*/pkg staging dirs and /tmp/{vtest-*,vulcanium-pkg-check,aur-push}
+  clean [--out [variant|all] | --old-shared]
+                                         Default: remove build/*/pkg & temps; --out removes out/; --old-shared prunes old shared Chromium trees
 
 Variants: vulcanium | ungoogled-vulcanium | helcanium | all
 EOF
@@ -49,7 +53,7 @@ EOF
 
 pkgbuild_for_variant() {
   case "$1" in
-    vulcanium) echo "${ROOT_DIR}/arch/PKGBUILD" ;;
+    vulcanium) echo "${ROOT_DIR}/aur/vulcanium/PKGBUILD" ;;
     ungoogled-vulcanium) echo "${ROOT_DIR}/aur/ungoogled-vulcanium/PKGBUILD" ;;
     helcanium) echo "${ROOT_DIR}/aur/helcanium/PKGBUILD" ;;
   esac
@@ -57,7 +61,7 @@ pkgbuild_for_variant() {
 
 cmd_stage() {
   local target="${1:-all}"
-  mkdir -p "$SRC_DIR" "$BUILD_ROOT"
+  mkdir -p "$SRC_DIR" "$BUILD_ROOT" "$SHARED_DIR"
   ln -sfn "${ROOT_DIR}/patches" "${BUILD_ROOT}/patches"
   ln -sfn "${ROOT_DIR}/config" "${BUILD_ROOT}/config"
   ensure_release_conf
@@ -66,17 +70,92 @@ cmd_stage() {
   while IFS= read -r v; do
     mkdir -p "${BUILD_ROOT}/${v}"
     cp "$(pkgbuild_for_variant "$v")" "${BUILD_ROOT}/${v}/PKGBUILD"
+    if [[ -d "${BUILD_ROOT}/${v}/src" ]]; then
+      if [[ ! -e "${BUILD_ROOT}/${v}/src/vulcanium" || -L "${BUILD_ROOT}/${v}/src/vulcanium" ]]; then
+        ln -sfn "$ROOT_DIR" "${BUILD_ROOT}/${v}/src/vulcanium"
+      fi
+    fi
     echo "Staged ${BUILD_ROOT}/${v}"
   done < <(resolve_variants "$target")
+}
+
+cmd_sync_shared() {
+  local base_pkgbuild="${ROOT_DIR}/aur/vulcanium/PKGBUILD"
+  local pkgver launcher_ver crubit_rev
+  pkgver="$(sed -n 's/^pkgver=//p' "$base_pkgbuild" | head -n1)"
+  launcher_ver="$(sed -n 's/^_launcher_ver=//p' "$base_pkgbuild" | head -n1)"
+  crubit_rev="$(sed -n 's/^_crubit_rev=//p' "$base_pkgbuild" | head -n1)"
+
+  mkdir -p "$SRC_DIR" "$SHARED_DIR" "${SHARED_DIR}/helium-dl-cache"
+
+  local lite_tar="${SRC_DIR}/chromium-${pkgver}-lite.tar.xz"
+  local launcher_tar="${SRC_DIR}/chromium-launcher-${launcher_ver}.tar.gz"
+  if [[ ( ! -d "${SHARED_DIR}/chromium-${pkgver}" && ! -f "$lite_tar" ) || ( ! -d "${SHARED_DIR}/chromium-launcher-${launcher_ver}" && ! -f "$launcher_tar" ) || ! -d "${SRC_DIR}/crubit" ]]; then
+    cmd_stage vulcanium >/dev/null
+    echo "==> Fetching/verifying shared source archives into ${SRC_DIR}..."
+    (cd "${BUILD_ROOT}/vulcanium" && SRCDEST="$SRC_DIR" makepkg --verifysource --noconfirm)
+  fi
+
+  if [[ ! -d "${SHARED_DIR}/chromium-${pkgver}" ]]; then
+    echo "==> Extracting shared Chromium ${pkgver} source..."
+    rm -rf "${SHARED_DIR}/.extract-chromium"
+    mkdir -p "${SHARED_DIR}/.extract-chromium"
+    bsdtar -xf "$lite_tar" -C "${SHARED_DIR}/.extract-chromium"
+    mv "${SHARED_DIR}/.extract-chromium/chromium-${pkgver}" "${SHARED_DIR}/chromium-${pkgver}"
+    rmdir "${SHARED_DIR}/.extract-chromium"
+  else
+    echo "Shared Chromium ${pkgver} ready: ${SHARED_DIR}/chromium-${pkgver}"
+  fi
+
+  if [[ ! -d "${SHARED_DIR}/chromium-launcher-${launcher_ver}" ]]; then
+    echo "==> Extracting shared chromium-launcher-${launcher_ver}..."
+    rm -rf "${SHARED_DIR}/.extract-launcher"
+    mkdir -p "${SHARED_DIR}/.extract-launcher"
+    bsdtar -xf "$launcher_tar" -C "${SHARED_DIR}/.extract-launcher"
+    mv "${SHARED_DIR}/.extract-launcher/chromium-launcher-${launcher_ver}" "${SHARED_DIR}/chromium-launcher-${launcher_ver}"
+    rmdir "${SHARED_DIR}/.extract-launcher"
+  else
+    echo "Shared chromium-launcher-${launcher_ver} ready: ${SHARED_DIR}/chromium-launcher-${launcher_ver}"
+  fi
+
+  local current_crubit=""
+  if [[ -d "${SHARED_DIR}/crubit/.git" || -f "${SHARED_DIR}/crubit/.git" ]]; then
+    current_crubit="$(git -C "${SHARED_DIR}/crubit" rev-parse HEAD 2>/dev/null || true)"
+  fi
+  if [[ "$current_crubit" != "$crubit_rev" ]]; then
+    echo "==> Syncing shared crubit @ ${crubit_rev:0:12}..."
+    if ! git -C "${SRC_DIR}/crubit" cat-file -e "${crubit_rev}^{commit}" 2>/dev/null; then
+      if [[ -d "${SRC_DIR}/crubit" ]]; then
+        git -C "${SRC_DIR}/crubit" fetch --all --tags
+      else
+        git clone --mirror "https://chromium.googlesource.com/external/github.com/google/crubit.git" "${SRC_DIR}/crubit"
+      fi
+    fi
+    if [[ ! -d "${SHARED_DIR}/crubit/.git" ]]; then
+      rm -rf "${SHARED_DIR}/crubit"
+      git clone --no-checkout "${SRC_DIR}/crubit" "${SHARED_DIR}/crubit"
+    else
+      git -C "${SHARED_DIR}/crubit" fetch --tags --force "${SRC_DIR}/crubit" '+refs/heads/*:refs/remotes/origin/*'
+    fi
+    git -C "${SHARED_DIR}/crubit" checkout -f "$crubit_rev"
+    (cd "${SHARED_DIR}/crubit" && cargo fetch --locked --target host-tuple)
+  else
+    echo "Shared crubit ready @ ${crubit_rev:0:12}: ${SHARED_DIR}/crubit"
+  fi
 }
 
 cmd_prepare() {
   local target="${1:-all}"
   cmd_stage "$target"
+  cmd_sync_shared
   local v
   while IFS= read -r v; do
     echo "==> Preparing ${v}..."
-    (cd "${BUILD_ROOT}/${v}" && SRCDEST="$SRC_DIR" makepkg -Co --noconfirm)
+    (cd "${BUILD_ROOT}/${v}" && \
+      SRCDEST="$SRC_DIR" \
+      VULCANIUM_SHARED_SRC="$SHARED_DIR" \
+      VULCANIUM_LOCAL_REPO="$ROOT_DIR" \
+      makepkg -Co --noconfirm)
   done < <(resolve_variants "$target")
 }
 
@@ -103,8 +182,127 @@ cmd_build() {
     (cd "${BUILD_ROOT}/${v}" && \
       VULCANIUM_PORTABLE="${VULCANIUM_PORTABLE:-1}" \
       SRCDEST="$SRC_DIR" \
+      VULCANIUM_SHARED_SRC="$SHARED_DIR" \
+      VULCANIUM_LOCAL_REPO="$ROOT_DIR" \
       makepkg --config "$RELEASE_CONF" "${flags[@]}")
   done < <(resolve_variants "$target")
+}
+
+cmd_dedup() {
+  local pkgver
+  pkgver="$(sed -n 's/^pkgver=//p' "${ROOT_DIR}/aur/vulcanium/PKGBUILD" | head -n1)"
+  python3 - "$BUILD_ROOT" "$SHARED_DIR" "$pkgver" "${ALL_VARIANTS[@]}" <<'PY'
+import errno
+import fcntl
+import os
+import stat
+import struct
+import sys
+
+build_root = sys.argv[1]
+shared_dir = sys.argv[2]
+pkgver = sys.argv[3]
+variants = sys.argv[4:]
+
+FIDEDUPERANGE = 0xC0189436
+CHUNK_SIZE = 16 * 1024 * 1024
+MIN_SIZE = 4096
+
+shared_tree = os.path.join(shared_dir, f"chromium-{pkgver}")
+if os.path.isdir(shared_tree):
+    ref_root = shared_tree
+    dst_variants = variants
+else:
+    ref_root = os.path.join(build_root, "vulcanium", "src", f"chromium-{pkgver}")
+    dst_variants = [v for v in variants if v != "vulcanium"]
+
+if not os.path.isdir(ref_root):
+    print(f"Reference tree not found: {ref_root}", file=sys.stderr)
+    sys.exit(1)
+
+print(f"Deduplicating against reference tree: {ref_root}")
+total_files = 0
+total_bytes = 0
+unsupported = False
+
+for v in dst_variants:
+    dst_root = os.path.join(build_root, v, "src", f"chromium-{pkgver}")
+    if not os.path.isdir(dst_root):
+        print(f"Skipping missing variant tree: {dst_root}")
+        continue
+
+    v_files = 0
+    v_bytes = 0
+    for root, dirs, files in os.walk(dst_root):
+        rel_dir = os.path.relpath(root, dst_root)
+        if rel_dir == "out" or rel_dir.startswith("out/"):
+            dirs[:] = []
+            continue
+        if "out" in dirs and rel_dir == ".":
+            dirs.remove("out")
+        for fn in files:
+            dst_path = os.path.join(root, fn)
+            try:
+                dst_st = os.lstat(dst_path)
+            except OSError:
+                continue
+            if not stat.S_ISREG(dst_st.st_mode) or dst_st.st_size < MIN_SIZE:
+                continue
+            rel = os.path.relpath(dst_path, dst_root)
+            src_path = os.path.join(ref_root, rel)
+            try:
+                src_st = os.lstat(src_path)
+            except OSError:
+                continue
+            if not stat.S_ISREG(src_st.st_mode) or src_st.st_size != dst_st.st_size:
+                continue
+            if src_st.st_dev == dst_st.st_dev and src_st.st_ino == dst_st.st_ino:
+                continue
+
+            try:
+                with open(src_path, "rb") as sf, open(dst_path, "r+b") as df:
+                    if sf.read(4096) != df.read(4096):
+                        continue
+                    src_fd = sf.fileno()
+                    dst_fd = df.fileno()
+                    size = src_st.st_size
+                    offset = 0
+                    file_deduped = 0
+                    while offset < size:
+                        chunk_len = min(CHUNK_SIZE, size - offset)
+                        buf = bytearray(struct.pack("=QQHHIqQQiI", offset, chunk_len, 1, 0, 0, dst_fd, offset, 0, 0, 0))
+                        fcntl.ioctl(src_fd, FIDEDUPERANGE, buf, True)
+                        bytes_deduped = struct.unpack_from("=Q", buf, 40)[0]
+                        status = struct.unpack_from("=i", buf, 48)[0]
+                        if status == 0:
+                            file_deduped += bytes_deduped
+                        elif status < 0:
+                            if -status in (errno.EOPNOTSUPP, errno.ENOTTY, errno.EPERM):
+                                unsupported = True
+                            break
+                        else:
+                            break
+                        offset += chunk_len
+                    if file_deduped > 0:
+                        v_files += 1
+                        v_bytes += file_deduped
+            except OSError as e:
+                if e.errno in (errno.EOPNOTSUPP, errno.ENOTTY):
+                    unsupported = True
+                    break
+                continue
+        if unsupported:
+            break
+
+    total_files += v_files
+    total_bytes += v_bytes
+    print(f"  {v}: {v_files} files deduplicated ({v_bytes / (1024**3):.2f} GiB)")
+    if unsupported:
+        print("FIDEDUPERANGE is not supported on this filesystem.", file=sys.stderr)
+        sys.exit(1)
+
+print(f"Total deduplicated: {total_files} files ({total_bytes / (1024**3):.2f} GiB)")
+PY
 }
 
 write_vtest_html() {
@@ -379,8 +577,45 @@ PY
 }
 
 cmd_clean() {
-  rm -rf "${BUILD_ROOT}"/*/pkg /tmp/vtest-* /tmp/vulcanium-pkg-check /tmp/aur-push
-  echo "Cleaned build/*/pkg and temporary /tmp directories."
+  if [[ $# -eq 0 ]]; then
+    rm -rf "${BUILD_ROOT}"/*/pkg /tmp/vtest-* /tmp/vulcanium-pkg-check /tmp/aur-push
+    echo "Cleaned build/*/pkg and temporary /tmp directories."
+    return 0
+  fi
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --out)
+        local target="all"
+        if [[ -n "${2:-}" && "${2:-}" != --* ]]; then
+          target="$2"
+          shift
+        fi
+        local v
+        while IFS= read -r v; do
+          rm -rf "${BUILD_ROOT}/${v}"/src/chromium-*/out
+          echo "Cleaned out/ for ${v}."
+        done < <(resolve_variants "$target")
+        ;;
+      --old-shared)
+        local pkgver d
+        pkgver="$(sed -n 's/^pkgver=//p' "${ROOT_DIR}/aur/vulcanium/PKGBUILD" | head -n1)"
+        for d in "${SHARED_DIR}"/chromium-*; do
+          [[ -d "$d" ]] || continue
+          case "$(basename "$d")" in
+            "chromium-${pkgver}"|chromium-launcher-*) continue ;;
+          esac
+          rm -rf "$d"
+          echo "Removed old shared tree: $d"
+        done
+        ;;
+      *)
+        echo "Unknown clean option: $1" >&2
+        exit 1
+        ;;
+    esac
+    shift
+  done
 }
 
 cmd="${1:-}"
@@ -392,8 +627,10 @@ shift
 
 case "$cmd" in
   stage) cmd_stage "$@" ;;
+  sync-shared) cmd_sync_shared "$@" ;;
   prepare) cmd_prepare "$@" ;;
   build) cmd_build "$@" ;;
+  dedup) cmd_dedup "$@" ;;
   test) cmd_test "$@" ;;
   aur-sync) cmd_aur_sync "$@" ;;
   aur-push) cmd_aur_push "$@" ;;

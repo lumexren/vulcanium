@@ -1,3 +1,30 @@
+--- a/media/gpu/BUILD.gn
++++ b/media/gpu/BUILD.gn
+@@ -179,8 +179,24 @@
+     if (enable_vulkan) {
+       deps += [ "//gpu/vulkan" ]
+     }
+   }
+ 
++  if (is_linux && enable_vulkan) {
++    sources += [
++      "vulkan/vulkan_video_decoder.cc",
++      "vulkan/vulkan_video_decoder.h",
++      "vulkan/vulkan_video_device.cc",
++      "vulkan/vulkan_video_device.h",
++    ]
++    deps += [
++      "//third_party/ffmpeg",
++      "//third_party/libyuv",
++      "//third_party/vulkan-headers/src:vulkan_headers",
++      "//gpu/vulkan",
++      "//skia",
++    ]
++  }
++
+   if (use_v4l2_codec) {
+     public_deps += [ "//media/gpu/v4l2" ]
+   }
 --- a/media/base/decoder.h
 +++ b/media/base/decoder.h
 @@ -62,9 +62,10 @@
@@ -24,1400 +51,8 @@
  }
  
 --- /dev/null
-+++ b/media/gpu/vulkan/vulkan_video_device.h
-@@ -0,0 +1,244 @@
-+// Copyright 2026 The Vulcanium Authors
-+// Use of this source code is governed by a BSD-style license that can be
-+// found in the LICENSE file.
-+
-+#ifndef MEDIA_GPU_VULKAN_VULKAN_VIDEO_DEVICE_H_
-+#define MEDIA_GPU_VULKAN_VULKAN_VIDEO_DEVICE_H_
-+
-+#include <vulkan/vulkan.h>
-+
-+#include <atomic>
-+#include <cstdint>
-+#include <memory>
-+#include <optional>
-+#include <tuple>
-+#include <utility>
-+#include <vector>
-+
-+#include "base/containers/flat_map.h"
-+
-+#include "base/files/scoped_file.h"
-+#include "base/functional/callback.h"
-+#include "base/memory/scoped_refptr.h"
-+#include "base/no_destructor.h"
-+#include "base/synchronization/lock.h"
-+#include "base/threading/thread.h"
-+#include "media/gpu/media_gpu_export.h"
-+#include "ui/gfx/geometry/size.h"
-+
-+namespace base {
-+class SequencedTaskRunner;
-+}  // namespace base
-+
-+struct AVBufferRef;
-+struct AVVulkanDeviceContext;
-+
-+namespace media {
-+
-+struct VkCopyProcs {
-+  PFN_vkCreateImage vkCreateImage = nullptr;
-+  PFN_vkDestroyImage vkDestroyImage = nullptr;
-+  PFN_vkGetImageMemoryRequirements vkGetImageMemoryRequirements = nullptr;
-+  PFN_vkGetImageMemoryRequirements2 vkGetImageMemoryRequirements2 = nullptr;
-+  PFN_vkAllocateMemory vkAllocateMemory = nullptr;
-+  PFN_vkFreeMemory vkFreeMemory = nullptr;
-+  PFN_vkBindImageMemory vkBindImageMemory = nullptr;
-+  PFN_vkBindImageMemory2 vkBindImageMemory2 = nullptr;
-+  PFN_vkGetImageSubresourceLayout vkGetImageSubresourceLayout = nullptr;
-+  PFN_vkGetMemoryFdKHR vkGetMemoryFdKHR = nullptr;
-+  PFN_vkGetMemoryFdPropertiesKHR vkGetMemoryFdPropertiesKHR = nullptr;
-+  PFN_vkCreateCommandPool vkCreateCommandPool = nullptr;
-+  PFN_vkDestroyCommandPool vkDestroyCommandPool = nullptr;
-+  PFN_vkResetCommandPool vkResetCommandPool = nullptr;
-+  PFN_vkAllocateCommandBuffers vkAllocateCommandBuffers = nullptr;
-+  PFN_vkBeginCommandBuffer vkBeginCommandBuffer = nullptr;
-+  PFN_vkEndCommandBuffer vkEndCommandBuffer = nullptr;
-+  PFN_vkCmdPipelineBarrier vkCmdPipelineBarrier = nullptr;
-+  PFN_vkCmdCopyImage vkCmdCopyImage = nullptr;
-+  PFN_vkCreateFence vkCreateFence = nullptr;
-+  PFN_vkDestroyFence vkDestroyFence = nullptr;
-+  PFN_vkResetFences vkResetFences = nullptr;
-+  PFN_vkGetFenceStatus vkGetFenceStatus = nullptr;
-+  PFN_vkWaitForFences vkWaitForFences = nullptr;
-+  PFN_vkGetFenceFdKHR vkGetFenceFdKHR = nullptr;
-+  PFN_vkGetPhysicalDeviceExternalFenceProperties
-+      vkGetPhysicalDeviceExternalFenceProperties = nullptr;
-+  PFN_vkQueueSubmit vkQueueSubmit = nullptr;
-+  PFN_vkGetDeviceQueue vkGetDeviceQueue = nullptr;
-+  PFN_vkGetPhysicalDeviceMemoryProperties
-+      vkGetPhysicalDeviceMemoryProperties = nullptr;
-+  PFN_vkGetPhysicalDeviceMemoryProperties2
-+      vkGetPhysicalDeviceMemoryProperties2 = nullptr;
-+  PFN_vkEnumerateDeviceExtensionProperties
-+      vkEnumerateDeviceExtensionProperties = nullptr;
-+  PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR
-+      vkGetPhysicalDeviceVideoCapabilitiesKHR = nullptr;
-+  PFN_vkGetPhysicalDeviceFormatProperties2
-+      vkGetPhysicalDeviceFormatProperties2 = nullptr;
-+  PFN_vkGetPhysicalDeviceImageFormatProperties2
-+      vkGetPhysicalDeviceImageFormatProperties2 = nullptr;
-+  PFN_vkGetImageDrmFormatModifierPropertiesEXT
-+      vkGetImageDrmFormatModifierPropertiesEXT = nullptr;
-+  PFN_vkCreateImageView vkCreateImageView = nullptr;
-+  PFN_vkDestroyImageView vkDestroyImageView = nullptr;
-+  PFN_vkCreateShaderModule vkCreateShaderModule = nullptr;
-+  PFN_vkDestroyShaderModule vkDestroyShaderModule = nullptr;
-+  PFN_vkCreateDescriptorSetLayout vkCreateDescriptorSetLayout = nullptr;
-+  PFN_vkDestroyDescriptorSetLayout vkDestroyDescriptorSetLayout = nullptr;
-+  PFN_vkCreatePipelineLayout vkCreatePipelineLayout = nullptr;
-+  PFN_vkDestroyPipelineLayout vkDestroyPipelineLayout = nullptr;
-+  PFN_vkCreateComputePipelines vkCreateComputePipelines = nullptr;
-+  PFN_vkDestroyPipeline vkDestroyPipeline = nullptr;
-+  PFN_vkCreateDescriptorPool vkCreateDescriptorPool = nullptr;
-+  PFN_vkDestroyDescriptorPool vkDestroyDescriptorPool = nullptr;
-+  PFN_vkAllocateDescriptorSets vkAllocateDescriptorSets = nullptr;
-+  PFN_vkUpdateDescriptorSets vkUpdateDescriptorSets = nullptr;
-+  PFN_vkCmdBindPipeline vkCmdBindPipeline = nullptr;
-+  PFN_vkCmdBindDescriptorSets vkCmdBindDescriptorSets = nullptr;
-+  PFN_vkCmdPushConstants vkCmdPushConstants = nullptr;
-+  PFN_vkCmdDispatch vkCmdDispatch = nullptr;
-+};
-+
-+struct VkCopyInfo {
-+  VkCopyProcs procs;
-+  VkPhysicalDeviceMemoryProperties mem_props{};
-+  std::vector<uint64_t> preferred_nv12_modifiers;
-+  std::vector<uint64_t> preferred_p010_modifiers;
-+  uint64_t total_device_local_vram_bytes = 0;
-+  uint32_t copy_queue_family = 0;
-+  VkQueue copy_queue = VK_NULL_HANDLE;
-+  bool copy_queue_is_dedicated_transfer = false;
-+  uint32_t compute_queue_family = 0;
-+  VkQueue compute_queue = VK_NULL_HANDLE;
-+  bool has_compute_queue = false;
-+  bool compute_procs_ready = false;
-+  bool has_memory_budget = false;
-+  bool has_sync_fd_fence = false;
-+  bool procs_ready = false;
-+};
-+
-+struct CodecCapability {
-+  bool supported = false;
-+  gfx::Size min_size{64, 64};
-+  gfx::Size max_size{4096, 4096};
-+};
-+
-+struct VulkanVideoCapabilities {
-+  bool probed = false;
-+  bool has_decode_queue = false;
-+  bool has_encode_queue = false;
-+  CodecCapability decode_h264;
-+  CodecCapability decode_hevc;
-+  CodecCapability decode_hevc_10bit;
-+  CodecCapability decode_vp9;
-+  CodecCapability decode_vp9_10bit;
-+  CodecCapability decode_av1;
-+  CodecCapability decode_av1_10bit;
-+  CodecCapability encode_h264;
-+  CodecCapability encode_hevc;
-+  CodecCapability encode_hevc_10bit;
-+  CodecCapability encode_av1;
-+  CodecCapability encode_av1_10bit;
-+};
-+
-+struct VulkanVramBudget {
-+  uint64_t total_device_local_bytes = 0;
-+  uint64_t budget_bytes = 0;
-+  uint64_t usage_bytes = 0;
-+  uint64_t available_bytes = 0;
-+  bool live_budget_supported = false;
-+};
-+
-+// Holds a single GPU-process-wide FFmpeg AV_HWDEVICE_TYPE_VULKAN context,
-+// resolved Vulkan function pointers, and cached hardware video capabilities so
-+// decoders and encoders share one VkDevice and avoid repeated device creation.
-+class MEDIA_GPU_EXPORT VulkanVideoDevice {
-+ public:
-+  static VulkanVideoDevice* GetInstance();
-+
-+  AVBufferRef* AcquireDevice();
-+  const VkCopyInfo* GetCopyInfo() const { return &copy_info_; }
-+  const VulkanVideoCapabilities& GetCapabilities();
-+  VulkanVramBudget QueryVramBudget();
-+  bool TryAcquireDecoderAdmission(uint64_t estimated_bytes,
-+                                  int* active_decoders_out = nullptr,
-+                                  VulkanVramBudget* budget_out = nullptr);
-+  void NotifyDecoderVramAllocated(uint64_t newly_allocated_bytes);
-+  void ReleaseDecoderAdmission(uint64_t reserved_bytes,
-+                               uint64_t remaining_pending_bytes);
-+  void WatchSyncFdReadable(base::ScopedFD fd,
-+                           scoped_refptr<base::SequencedTaskRunner> reply_runner,
-+                           base::OnceClosure on_readable);
-+  std::optional<bool> LookupEncodeImportModifier(uint64_t modifier,
-+                                                 bool disjoint,
-+                                                 uint32_t vk_format);
-+  void CacheEncodeImportModifier(uint64_t modifier,
-+                                 bool disjoint,
-+                                 uint32_t vk_format,
-+                                 bool supported);
-+
-+ private:
-+  friend class base::NoDestructor<VulkanVideoDevice>;
-+  VulkanVideoDevice() = default;
-+  ~VulkanVideoDevice() = delete;
-+
-+  bool EnsureInitializedLocked();
-+
-+  base::Lock lock_;
-+  AVBufferRef* device_ctx_ = nullptr;
-+  VkCopyInfo copy_info_;
-+  bool copy_info_attempted_ = false;
-+  VulkanVideoCapabilities caps_;
-+
-+  base::Lock admission_lock_;
-+  int active_decoders_ = 0;
-+  uint64_t total_estimated_vram_bytes_ = 0;
-+  uint64_t pending_unallocated_vram_bytes_ = 0;
-+
-+  base::Lock fence_io_lock_;
-+  std::atomic<bool> fence_io_ready_{false};
-+  scoped_refptr<base::SequencedTaskRunner> fence_io_runner_;
-+  std::unique_ptr<base::Thread> fence_io_thread_;
-+
-+  base::Lock encode_mod_cache_lock_;
-+  base::flat_map<std::tuple<uint64_t, bool, uint32_t>, bool>
-+      encode_import_modifier_cache_;
-+};
-+
-+MEDIA_GPU_EXPORT bool CreateCopyCmdResources(
-+    AVVulkanDeviceContext* vk_dev,
-+    const VkCopyInfo& info,
-+    VkCommandPool* pool_out,
-+    VkCommandBuffer* buf_out,
-+    VkFence* fence_out,
-+    bool export_sync_fd = false,
-+    uint32_t queue_family_override = UINT32_MAX);
-+
-+MEDIA_GPU_EXPORT base::ScopedFD ExportFenceSyncFd(
-+    AVVulkanDeviceContext* vk_dev,
-+    const VkCopyProcs& procs,
-+    VkFence fence,
-+    bool* already_signaled_out = nullptr);
-+
-+MEDIA_GPU_EXPORT void DestroyCopyCmdResources(AVVulkanDeviceContext* vk_dev,
-+                                              const VkCopyProcs& procs,
-+                                              VkCommandPool pool,
-+                                              VkFence fence);
-+
-+MEDIA_GPU_EXPORT VkResult GetFenceStatus(AVVulkanDeviceContext* vk_dev,
-+                                         const VkCopyProcs& procs,
-+                                         VkFence fence);
-+
-+MEDIA_GPU_EXPORT VkResult WaitForFence(AVVulkanDeviceContext* vk_dev,
-+                                       const VkCopyProcs& procs,
-+                                       VkFence fence,
-+                                       uint64_t timeout_ns);
-+
-+MEDIA_GPU_EXPORT void CleanupVkImageMemory(AVVulkanDeviceContext* vk_dev,
-+                                           const VkCopyProcs& procs,
-+                                           VkImage img,
-+                                           VkDeviceMemory mem);
-+
-+}  // namespace media
-+
-+#endif  // MEDIA_GPU_VULKAN_VULKAN_VIDEO_DEVICE_H_
---- /dev/null
-+++ b/media/gpu/vulkan/vulkan_video_device.cc
-@@ -0,0 +1,1142 @@
-+// Copyright 2026 The Vulcanium Authors
-+// Use of this source code is governed by a BSD-style license that can be
-+// found in the LICENSE file.
-+
-+#include "media/gpu/vulkan/vulkan_video_device.h"
-+
-+#include <drm_fourcc.h>
-+
-+#include <algorithm>
-+#include <cstdlib>
-+#include <ios>
-+#include <string_view>
-+#include <tuple>
-+#include <vector>
-+
-+#include "base/compiler_specific.h"
-+#include "base/files/file_descriptor_watcher_posix.h"
-+#include "base/functional/bind.h"
-+#include "base/logging.h"
-+#include "base/message_loop/message_pump_type.h"
-+#include "base/strings/string_number_conversions.h"
-+#include "base/task/sequenced_task_runner.h"
-+#include "media/ffmpeg/ffmpeg_common.h"
-+
-+extern "C" {
-+#include <libavutil/buffer.h>
-+#include <libavutil/dict.h>
-+#include <libavutil/hwcontext.h>
-+#include <libavutil/hwcontext_vulkan.h>
-+}
-+
-+namespace media {
-+
-+namespace {
-+
-+NO_SANITIZE("cfi") __attribute__((noinline))
-+std::vector<uint64_t> ProbeExportable2PlaneModifiers(
-+    AVVulkanDeviceContext* vk_dev,
-+    const VkCopyProcs& p,
-+    VkFormat vk_format) {
-+  std::vector<uint64_t> result;
-+  if (!p.vkGetPhysicalDeviceFormatProperties2 || !vk_dev->phys_dev) {
-+    return result;
-+  }
-+
-+  VkDrmFormatModifierPropertiesListEXT mod_list{
-+      .sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT,
-+  };
-+  VkFormatProperties2 fmt_props{
-+      .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
-+      .pNext = &mod_list,
-+  };
-+  p.vkGetPhysicalDeviceFormatProperties2(vk_dev->phys_dev, vk_format,
-+                                         &fmt_props);
-+  if (mod_list.drmFormatModifierCount == 0) {
-+    return result;
-+  }
-+
-+  std::vector<VkDrmFormatModifierPropertiesEXT> mod_props(
-+      mod_list.drmFormatModifierCount);
-+  mod_list.pDrmFormatModifierProperties = mod_props.data();
-+  p.vkGetPhysicalDeviceFormatProperties2(vk_dev->phys_dev, vk_format,
-+                                         &fmt_props);
-+
-+  constexpr VkFormatFeatureFlags kRequiredFeatures =
-+      VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
-+  bool linear_supported = false;
-+  for (const auto& mp : mod_props) {
-+    if (mp.drmFormatModifierPlaneCount != 2 ||
-+        (mp.drmFormatModifierTilingFeatures & kRequiredFeatures) !=
-+            kRequiredFeatures) {
-+      continue;
-+    }
-+    bool exportable = true;
-+    if (p.vkGetPhysicalDeviceImageFormatProperties2) {
-+      VkPhysicalDeviceImageDrmFormatModifierInfoEXT mod_info{
-+          .sType =
-+              VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT,
-+          .drmFormatModifier = mp.drmFormatModifier,
-+          .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
-+      };
-+      VkPhysicalDeviceExternalImageFormatInfo ext_info{
-+          .sType =
-+              VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
-+          .pNext = &mod_info,
-+          .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
-+      };
-+      VkPhysicalDeviceImageFormatInfo2 img_info{
-+          .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
-+          .pNext = &ext_info,
-+          .format = vk_format,
-+          .type = VK_IMAGE_TYPE_2D,
-+          .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
-+          .usage =
-+              VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-+      };
-+      VkExternalImageFormatProperties ext_props{
-+          .sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES,
-+      };
-+      VkImageFormatProperties2 img_props{
-+          .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
-+          .pNext = &ext_props,
-+      };
-+      VkResult res = p.vkGetPhysicalDeviceImageFormatProperties2(
-+          vk_dev->phys_dev, &img_info, &img_props);
-+      exportable =
-+          (res == VK_SUCCESS) &&
-+          ((ext_props.externalMemoryProperties.externalMemoryFeatures &
-+            VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) != 0);
-+    }
-+    if (!exportable) {
-+      continue;
-+    }
-+    if (mp.drmFormatModifier == DRM_FORMAT_MOD_LINEAR) {
-+      linear_supported = true;
-+    } else {
-+      result.push_back(mp.drmFormatModifier);
-+    }
-+  }
-+  if (linear_supported) {
-+    result.push_back(DRM_FORMAT_MOD_LINEAR);
-+  }
-+  return result;
-+}
-+
-+NO_SANITIZE("cfi") __attribute__((noinline))
-+void InitCopyInfo(AVVulkanDeviceContext* vk_dev, VkCopyInfo* info) {
-+  if (!vk_dev || !vk_dev->act_dev || !vk_dev->phys_dev || !vk_dev->inst ||
-+      !vk_dev->get_proc_addr) {
-+    return;
-+  }
-+
-+  auto vk_get_dev_proc = reinterpret_cast<PFN_vkGetDeviceProcAddr>(
-+      vk_dev->get_proc_addr(vk_dev->inst, "vkGetDeviceProcAddr"));
-+  if (!vk_get_dev_proc) {
-+    return;
-+  }
-+
-+#define LOAD_DEV_PROC(name)                               \
-+  info->procs.name = reinterpret_cast<PFN_##name>(        \
-+      vk_get_dev_proc(vk_dev->act_dev, #name))
-+  LOAD_DEV_PROC(vkCreateImage);
-+  LOAD_DEV_PROC(vkDestroyImage);
-+  LOAD_DEV_PROC(vkGetImageMemoryRequirements);
-+  LOAD_DEV_PROC(vkGetImageMemoryRequirements2);
-+  LOAD_DEV_PROC(vkAllocateMemory);
-+  LOAD_DEV_PROC(vkFreeMemory);
-+  LOAD_DEV_PROC(vkBindImageMemory);
-+  LOAD_DEV_PROC(vkBindImageMemory2);
-+  LOAD_DEV_PROC(vkGetImageSubresourceLayout);
-+  LOAD_DEV_PROC(vkGetMemoryFdKHR);
-+  LOAD_DEV_PROC(vkGetMemoryFdPropertiesKHR);
-+  LOAD_DEV_PROC(vkCreateCommandPool);
-+  LOAD_DEV_PROC(vkDestroyCommandPool);
-+  LOAD_DEV_PROC(vkResetCommandPool);
-+  LOAD_DEV_PROC(vkAllocateCommandBuffers);
-+  LOAD_DEV_PROC(vkBeginCommandBuffer);
-+  LOAD_DEV_PROC(vkEndCommandBuffer);
-+  LOAD_DEV_PROC(vkCmdPipelineBarrier);
-+  LOAD_DEV_PROC(vkCmdCopyImage);
-+  LOAD_DEV_PROC(vkCreateFence);
-+  LOAD_DEV_PROC(vkDestroyFence);
-+  LOAD_DEV_PROC(vkResetFences);
-+  LOAD_DEV_PROC(vkGetFenceStatus);
-+  LOAD_DEV_PROC(vkWaitForFences);
-+  LOAD_DEV_PROC(vkGetFenceFdKHR);
-+  LOAD_DEV_PROC(vkQueueSubmit);
-+  LOAD_DEV_PROC(vkGetDeviceQueue);
-+  LOAD_DEV_PROC(vkGetImageDrmFormatModifierPropertiesEXT);
-+  LOAD_DEV_PROC(vkCreateImageView);
-+  LOAD_DEV_PROC(vkDestroyImageView);
-+  LOAD_DEV_PROC(vkCreateShaderModule);
-+  LOAD_DEV_PROC(vkDestroyShaderModule);
-+  LOAD_DEV_PROC(vkCreateDescriptorSetLayout);
-+  LOAD_DEV_PROC(vkDestroyDescriptorSetLayout);
-+  LOAD_DEV_PROC(vkCreatePipelineLayout);
-+  LOAD_DEV_PROC(vkDestroyPipelineLayout);
-+  LOAD_DEV_PROC(vkCreateComputePipelines);
-+  LOAD_DEV_PROC(vkDestroyPipeline);
-+  LOAD_DEV_PROC(vkCreateDescriptorPool);
-+  LOAD_DEV_PROC(vkDestroyDescriptorPool);
-+  LOAD_DEV_PROC(vkAllocateDescriptorSets);
-+  LOAD_DEV_PROC(vkUpdateDescriptorSets);
-+  LOAD_DEV_PROC(vkCmdBindPipeline);
-+  LOAD_DEV_PROC(vkCmdBindDescriptorSets);
-+  LOAD_DEV_PROC(vkCmdPushConstants);
-+  LOAD_DEV_PROC(vkCmdDispatch);
-+#undef LOAD_DEV_PROC
-+
-+  if (!info->procs.vkGetImageMemoryRequirements2) {
-+    info->procs.vkGetImageMemoryRequirements2 =
-+        reinterpret_cast<PFN_vkGetImageMemoryRequirements2>(
-+            vk_get_dev_proc(vk_dev->act_dev, "vkGetImageMemoryRequirements2KHR"));
-+  }
-+  if (!info->procs.vkBindImageMemory2) {
-+    info->procs.vkBindImageMemory2 =
-+        reinterpret_cast<PFN_vkBindImageMemory2>(
-+            vk_get_dev_proc(vk_dev->act_dev, "vkBindImageMemory2KHR"));
-+  }
-+
-+#define LOAD_INST_PROC(name)                              \
-+  info->procs.name = reinterpret_cast<PFN_##name>(        \
-+      vk_dev->get_proc_addr(vk_dev->inst, #name))
-+  LOAD_INST_PROC(vkGetPhysicalDeviceMemoryProperties);
-+  LOAD_INST_PROC(vkGetPhysicalDeviceMemoryProperties2);
-+  LOAD_INST_PROC(vkEnumerateDeviceExtensionProperties);
-+  LOAD_INST_PROC(vkGetPhysicalDeviceVideoCapabilitiesKHR);
-+  LOAD_INST_PROC(vkGetPhysicalDeviceFormatProperties2);
-+  LOAD_INST_PROC(vkGetPhysicalDeviceImageFormatProperties2);
-+  LOAD_INST_PROC(vkGetPhysicalDeviceExternalFenceProperties);
-+#undef LOAD_INST_PROC
-+
-+  if (!info->procs.vkGetPhysicalDeviceExternalFenceProperties) {
-+    info->procs.vkGetPhysicalDeviceExternalFenceProperties =
-+        reinterpret_cast<PFN_vkGetPhysicalDeviceExternalFenceProperties>(
-+            vk_dev->get_proc_addr(
-+                vk_dev->inst, "vkGetPhysicalDeviceExternalFencePropertiesKHR"));
-+  }
-+
-+  if (!info->procs.vkGetPhysicalDeviceMemoryProperties2) {
-+    info->procs.vkGetPhysicalDeviceMemoryProperties2 =
-+        reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties2>(
-+            vk_dev->get_proc_addr(vk_dev->inst,
-+                                  "vkGetPhysicalDeviceMemoryProperties2KHR"));
-+  }
-+
-+  if (!info->procs.vkGetPhysicalDeviceFormatProperties2) {
-+    info->procs.vkGetPhysicalDeviceFormatProperties2 =
-+        reinterpret_cast<PFN_vkGetPhysicalDeviceFormatProperties2>(
-+            vk_dev->get_proc_addr(vk_dev->inst,
-+                                  "vkGetPhysicalDeviceFormatProperties2KHR"));
-+  }
-+  if (!info->procs.vkGetPhysicalDeviceImageFormatProperties2) {
-+    info->procs.vkGetPhysicalDeviceImageFormatProperties2 =
-+        reinterpret_cast<PFN_vkGetPhysicalDeviceImageFormatProperties2>(
-+            vk_dev->get_proc_addr(
-+                vk_dev->inst, "vkGetPhysicalDeviceImageFormatProperties2KHR"));
-+  }
-+
-+  const auto& p = info->procs;
-+  if (!p.vkCreateImage || !p.vkDestroyImage ||
-+      !p.vkGetImageMemoryRequirements || !p.vkAllocateMemory ||
-+      !p.vkFreeMemory || !p.vkBindImageMemory ||
-+      !p.vkGetImageSubresourceLayout || !p.vkGetMemoryFdKHR ||
-+      !p.vkCreateCommandPool || !p.vkDestroyCommandPool ||
-+      !p.vkResetCommandPool || !p.vkAllocateCommandBuffers ||
-+      !p.vkBeginCommandBuffer || !p.vkEndCommandBuffer ||
-+      !p.vkCmdPipelineBarrier || !p.vkCmdCopyImage || !p.vkCreateFence ||
-+      !p.vkDestroyFence || !p.vkResetFences || !p.vkGetFenceStatus ||
-+      !p.vkWaitForFences || !p.vkQueueSubmit || !p.vkGetDeviceQueue ||
-+      !p.vkGetPhysicalDeviceMemoryProperties) {
-+    return;
-+  }
-+
-+  p.vkGetPhysicalDeviceMemoryProperties(vk_dev->phys_dev, &info->mem_props);
-+
-+  uint64_t total_device_local = 0;
-+  for (uint32_t i = 0; i < info->mem_props.memoryHeapCount; ++i) {
-+    if (info->mem_props.memoryHeaps[i].flags &
-+        VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
-+      total_device_local += info->mem_props.memoryHeaps[i].size;
-+    }
-+  }
-+  info->total_device_local_vram_bytes = total_device_local;
-+
-+  uint32_t qf =
-+      vk_dev->nb_qf > 0 ? static_cast<uint32_t>(vk_dev->qf[0].idx) : 0u;
-+  bool dedicated_transfer = false;
-+  for (int qi = 0; qi < vk_dev->nb_qf; ++qi) {
-+    const VkQueueFlags flags = vk_dev->qf[qi].flags;
-+    if ((flags & VK_QUEUE_TRANSFER_BIT) &&
-+        !(flags & VK_QUEUE_GRAPHICS_BIT)) {
-+      qf = static_cast<uint32_t>(vk_dev->qf[qi].idx);
-+      dedicated_transfer = true;
-+      break;
-+    }
-+  }
-+  if (!dedicated_transfer) {
-+    for (int qi = 0; qi < vk_dev->nb_qf; ++qi) {
-+      const VkQueueFlags flags = vk_dev->qf[qi].flags;
-+      if (flags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_TRANSFER_BIT)) {
-+        qf = static_cast<uint32_t>(vk_dev->qf[qi].idx);
-+        if (flags & VK_QUEUE_GRAPHICS_BIT) {
-+          break;
-+        }
-+      }
-+    }
-+  }
-+  info->copy_queue_family = qf;
-+  p.vkGetDeviceQueue(vk_dev->act_dev, qf, 0, &info->copy_queue);
-+  info->copy_queue_is_dedicated_transfer = dedicated_transfer;
-+
-+  uint32_t compute_qf = 0;
-+  bool found_compute = false;
-+  bool dedicated_compute = false;
-+  for (int qi = 0; qi < vk_dev->nb_qf; ++qi) {
-+    const VkQueueFlags flags = vk_dev->qf[qi].flags;
-+    if ((flags & VK_QUEUE_COMPUTE_BIT) && !(flags & VK_QUEUE_GRAPHICS_BIT)) {
-+      compute_qf = static_cast<uint32_t>(vk_dev->qf[qi].idx);
-+      found_compute = true;
-+      dedicated_compute = true;
-+      break;
-+    }
-+  }
-+  if (!found_compute) {
-+    for (int qi = 0; qi < vk_dev->nb_qf; ++qi) {
-+      if (vk_dev->qf[qi].flags & VK_QUEUE_COMPUTE_BIT) {
-+        compute_qf = static_cast<uint32_t>(vk_dev->qf[qi].idx);
-+        found_compute = true;
-+        break;
-+      }
-+    }
-+  }
-+  if (found_compute) {
-+    info->compute_queue_family = compute_qf;
-+    p.vkGetDeviceQueue(vk_dev->act_dev, compute_qf, 0, &info->compute_queue);
-+    info->has_compute_queue = (info->compute_queue != VK_NULL_HANDLE);
-+  }
-+  info->compute_procs_ready =
-+      info->has_compute_queue && p.vkCreateImageView && p.vkDestroyImageView &&
-+      p.vkCreateShaderModule && p.vkDestroyShaderModule &&
-+      p.vkCreateDescriptorSetLayout && p.vkDestroyDescriptorSetLayout &&
-+      p.vkCreatePipelineLayout && p.vkDestroyPipelineLayout &&
-+      p.vkCreateComputePipelines && p.vkDestroyPipeline &&
-+      p.vkCreateDescriptorPool && p.vkDestroyDescriptorPool &&
-+      p.vkAllocateDescriptorSets && p.vkUpdateDescriptorSets &&
-+      p.vkCmdBindPipeline && p.vkCmdBindDescriptorSets &&
-+      p.vkCmdPushConstants && p.vkCmdDispatch;
-+
-+  info->preferred_nv12_modifiers = ProbeExportable2PlaneModifiers(
-+      vk_dev, p, VK_FORMAT_G8_B8R8_2PLANE_420_UNORM);
-+  info->preferred_p010_modifiers = ProbeExportable2PlaneModifiers(
-+      vk_dev, p, VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16);
-+
-+  info->has_sync_fd_fence = false;
-+  if (p.vkGetFenceFdKHR && p.vkGetPhysicalDeviceExternalFenceProperties) {
-+    VkPhysicalDeviceExternalFenceInfo efi{
-+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_FENCE_INFO,
-+        .handleType = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT,
-+    };
-+    VkExternalFenceProperties efp{
-+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_FENCE_PROPERTIES,
-+    };
-+    p.vkGetPhysicalDeviceExternalFenceProperties(vk_dev->phys_dev, &efi, &efp);
-+    info->has_sync_fd_fence =
-+        (efp.externalFenceFeatures &
-+         VK_EXTERNAL_FENCE_FEATURE_EXPORTABLE_BIT) != 0;
-+  }
-+
-+  VLOG(1) << "VulkanVideoDevice copy queue family=" << info->copy_queue_family
-+          << " dedicated_transfer=" << info->copy_queue_is_dedicated_transfer
-+          << " compute_qf=" << info->compute_queue_family
-+          << " has_compute=" << info->has_compute_queue
-+          << " dedicated_compute=" << dedicated_compute
-+          << " compute_procs_ready=" << info->compute_procs_ready
-+          << " has_sync_fd_fence=" << info->has_sync_fd_fence
-+          << " preferred_nv12_modifiers="
-+          << info->preferred_nv12_modifiers.size()
-+          << " first_nv12=0x" << std::hex
-+          << (info->preferred_nv12_modifiers.empty()
-+                  ? 0ULL
-+                  : info->preferred_nv12_modifiers.front())
-+          << std::dec
-+          << " preferred_p010_modifiers="
-+          << info->preferred_p010_modifiers.size()
-+          << " first_p010=0x" << std::hex
-+          << (info->preferred_p010_modifiers.empty()
-+                  ? 0ULL
-+                  : info->preferred_p010_modifiers.front())
-+          << std::dec;
-+  info->procs_ready = true;
-+}
-+
-+NO_SANITIZE("cfi") __attribute__((noinline))
-+CodecCapability QueryProfileCap(
-+    AVVulkanDeviceContext* vk_dev,
-+    const VkCopyProcs& procs,
-+    VkVideoCodecOperationFlagBitsKHR op,
-+    const void* profile_pnext,
-+    void* caps_pnext,
-+    VkVideoComponentBitDepthFlagBitsKHR bit_depth =
-+        VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR) {
-+  CodecCapability out;
-+  if (!vk_dev || !vk_dev->phys_dev ||
-+      !procs.vkGetPhysicalDeviceVideoCapabilitiesKHR) {
-+    return out;
-+  }
-+
-+  VkVideoProfileInfoKHR profile{
-+      .sType = VK_STRUCTURE_TYPE_VIDEO_PROFILE_INFO_KHR,
-+      .pNext = profile_pnext,
-+      .videoCodecOperation = op,
-+      .chromaSubsampling = VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR,
-+      .lumaBitDepth = bit_depth,
-+      .chromaBitDepth = bit_depth,
-+  };
-+  VkVideoCapabilitiesKHR vk_caps{
-+      .sType = VK_STRUCTURE_TYPE_VIDEO_CAPABILITIES_KHR,
-+      .pNext = caps_pnext,
-+  };
-+  VkResult res = procs.vkGetPhysicalDeviceVideoCapabilitiesKHR(
-+      vk_dev->phys_dev, &profile, &vk_caps);
-+  if (res != VK_SUCCESS || vk_caps.maxCodedExtent.width == 0 ||
-+      vk_caps.maxCodedExtent.height == 0) {
-+    return out;
-+  }
-+
-+  out.supported = true;
-+  out.min_size = gfx::Size(
-+      static_cast<int>(std::max(16u, vk_caps.minCodedExtent.width)),
-+      static_cast<int>(std::max(16u, vk_caps.minCodedExtent.height)));
-+  out.max_size = gfx::Size(static_cast<int>(vk_caps.maxCodedExtent.width),
-+                           static_cast<int>(vk_caps.maxCodedExtent.height));
-+  return out;
-+}
-+
-+NO_SANITIZE("cfi") __attribute__((noinline))
-+void ProbeVideoCapabilities(AVVulkanDeviceContext* vk_dev,
-+                            const VkCopyProcs& procs,
-+                            VulkanVideoCapabilities* caps,
-+                            bool* has_memory_budget_out) {
-+  caps->probed = true;
-+  if (!vk_dev || !vk_dev->phys_dev ||
-+      !procs.vkEnumerateDeviceExtensionProperties ||
-+      !procs.vkGetPhysicalDeviceVideoCapabilitiesKHR) {
-+    return;
-+  }
-+
-+  uint32_t ext_count = 0;
-+  if (procs.vkEnumerateDeviceExtensionProperties(
-+          vk_dev->phys_dev, nullptr, &ext_count, nullptr) != VK_SUCCESS ||
-+      ext_count == 0) {
-+    return;
-+  }
-+  std::vector<VkExtensionProperties> exts(ext_count);
-+  if (procs.vkEnumerateDeviceExtensionProperties(
-+          vk_dev->phys_dev, nullptr, &ext_count, exts.data()) != VK_SUCCESS) {
-+    return;
-+  }
-+
-+  const auto has_ext = [&](const char* name) {
-+    const std::string_view target(name);
-+    for (uint32_t i = 0; i < ext_count; ++i) {
-+      if (std::string_view(exts[i].extensionName) == target) {
-+        return true;
-+      }
-+    }
-+    return false;
-+  };
-+
-+  caps->has_decode_queue = has_ext(VK_KHR_VIDEO_DECODE_QUEUE_EXTENSION_NAME);
-+  caps->has_encode_queue = has_ext(VK_KHR_VIDEO_ENCODE_QUEUE_EXTENSION_NAME);
-+  if (has_memory_budget_out) {
-+    *has_memory_budget_out = has_ext(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
-+  }
-+
-+  if (caps->has_decode_queue) {
-+    if (has_ext(VK_KHR_VIDEO_DECODE_H264_EXTENSION_NAME)) {
-+      VkVideoDecodeH264ProfileInfoKHR p{
-+          .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_PROFILE_INFO_KHR,
-+          .stdProfileIdc = STD_VIDEO_H264_PROFILE_IDC_HIGH,
-+          .pictureLayout = VK_VIDEO_DECODE_H264_PICTURE_LAYOUT_PROGRESSIVE_KHR,
-+      };
-+      VkVideoDecodeH264CapabilitiesKHR h264_caps{
-+          .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_CAPABILITIES_KHR,
-+      };
-+      VkVideoDecodeCapabilitiesKHR dec_caps{
-+          .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR,
-+          .pNext = &h264_caps,
-+      };
-+      caps->decode_h264 = QueryProfileCap(
-+          vk_dev, procs, VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR, &p,
-+          &dec_caps);
-+    }
-+    if (has_ext(VK_KHR_VIDEO_DECODE_H265_EXTENSION_NAME)) {
-+      VkVideoDecodeH265ProfileInfoKHR p{
-+          .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_H265_PROFILE_INFO_KHR,
-+          .stdProfileIdc = STD_VIDEO_H265_PROFILE_IDC_MAIN,
-+      };
-+      VkVideoDecodeH265CapabilitiesKHR h265_caps{
-+          .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_H265_CAPABILITIES_KHR,
-+      };
-+      VkVideoDecodeCapabilitiesKHR dec_caps{
-+          .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR,
-+          .pNext = &h265_caps,
-+      };
-+      caps->decode_hevc = QueryProfileCap(
-+          vk_dev, procs, VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR, &p,
-+          &dec_caps);
-+
-+      VkVideoDecodeH265ProfileInfoKHR p10{
-+          .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_H265_PROFILE_INFO_KHR,
-+          .stdProfileIdc = STD_VIDEO_H265_PROFILE_IDC_MAIN_10,
-+      };
-+      VkVideoDecodeH265CapabilitiesKHR h265_caps10{
-+          .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_H265_CAPABILITIES_KHR,
-+      };
-+      VkVideoDecodeCapabilitiesKHR dec_caps10{
-+          .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR,
-+          .pNext = &h265_caps10,
-+      };
-+      caps->decode_hevc_10bit = QueryProfileCap(
-+          vk_dev, procs, VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR, &p10,
-+          &dec_caps10, VK_VIDEO_COMPONENT_BIT_DEPTH_10_BIT_KHR);
-+    }
-+    if (has_ext(VK_KHR_VIDEO_DECODE_VP9_EXTENSION_NAME)) {
-+      VkVideoDecodeVP9ProfileInfoKHR p{
-+          .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_VP9_PROFILE_INFO_KHR,
-+          .stdProfile = STD_VIDEO_VP9_PROFILE_0,
-+      };
-+      VkVideoDecodeVP9CapabilitiesKHR vp9_caps{
-+          .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_VP9_CAPABILITIES_KHR,
-+      };
-+      VkVideoDecodeCapabilitiesKHR dec_caps{
-+          .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR,
-+          .pNext = &vp9_caps,
-+      };
-+      caps->decode_vp9 = QueryProfileCap(
-+          vk_dev, procs, VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR, &p,
-+          &dec_caps);
-+
-+      VkVideoDecodeVP9ProfileInfoKHR p10{
-+          .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_VP9_PROFILE_INFO_KHR,
-+          .stdProfile = STD_VIDEO_VP9_PROFILE_2,
-+      };
-+      VkVideoDecodeVP9CapabilitiesKHR vp9_caps10{
-+          .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_VP9_CAPABILITIES_KHR,
-+      };
-+      VkVideoDecodeCapabilitiesKHR dec_caps10{
-+          .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR,
-+          .pNext = &vp9_caps10,
-+      };
-+      caps->decode_vp9_10bit = QueryProfileCap(
-+          vk_dev, procs, VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR, &p10,
-+          &dec_caps10, VK_VIDEO_COMPONENT_BIT_DEPTH_10_BIT_KHR);
-+    }
-+    if (has_ext(VK_KHR_VIDEO_DECODE_AV1_EXTENSION_NAME)) {
-+      VkVideoDecodeAV1ProfileInfoKHR p{
-+          .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PROFILE_INFO_KHR,
-+          .stdProfile = STD_VIDEO_AV1_PROFILE_MAIN,
-+          .filmGrainSupport = VK_FALSE,
-+      };
-+      VkVideoDecodeAV1CapabilitiesKHR av1_caps{
-+          .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_CAPABILITIES_KHR,
-+      };
-+      VkVideoDecodeCapabilitiesKHR dec_caps{
-+          .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR,
-+          .pNext = &av1_caps,
-+      };
-+      caps->decode_av1 = QueryProfileCap(
-+          vk_dev, procs, VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR, &p,
-+          &dec_caps);
-+
-+      VkVideoDecodeAV1CapabilitiesKHR av1_caps10{
-+          .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_CAPABILITIES_KHR,
-+      };
-+      VkVideoDecodeCapabilitiesKHR dec_caps10{
-+          .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR,
-+          .pNext = &av1_caps10,
-+      };
-+      caps->decode_av1_10bit = QueryProfileCap(
-+          vk_dev, procs, VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR, &p,
-+          &dec_caps10, VK_VIDEO_COMPONENT_BIT_DEPTH_10_BIT_KHR);
-+    }
-+  }
-+
-+  if (caps->has_encode_queue) {
-+    if (has_ext(VK_KHR_VIDEO_ENCODE_H264_EXTENSION_NAME)) {
-+      VkVideoEncodeH264ProfileInfoKHR p{
-+          .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_PROFILE_INFO_KHR,
-+          .stdProfileIdc = STD_VIDEO_H264_PROFILE_IDC_HIGH,
-+      };
-+      VkVideoEncodeH264CapabilitiesKHR h264_caps{
-+          .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_CAPABILITIES_KHR,
-+      };
-+      VkVideoEncodeCapabilitiesKHR enc_caps{
-+          .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR,
-+          .pNext = &h264_caps,
-+      };
-+      caps->encode_h264 = QueryProfileCap(
-+          vk_dev, procs, VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR, &p,
-+          &enc_caps);
-+    }
-+    if (has_ext(VK_KHR_VIDEO_ENCODE_H265_EXTENSION_NAME)) {
-+      VkVideoEncodeH265ProfileInfoKHR p{
-+          .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_PROFILE_INFO_KHR,
-+          .stdProfileIdc = STD_VIDEO_H265_PROFILE_IDC_MAIN,
-+      };
-+      VkVideoEncodeH265CapabilitiesKHR h265_caps{
-+          .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_CAPABILITIES_KHR,
-+      };
-+      VkVideoEncodeCapabilitiesKHR enc_caps{
-+          .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR,
-+          .pNext = &h265_caps,
-+      };
-+      caps->encode_hevc = QueryProfileCap(
-+          vk_dev, procs, VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR, &p,
-+          &enc_caps);
-+
-+      VkVideoEncodeH265ProfileInfoKHR p10{
-+          .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_PROFILE_INFO_KHR,
-+          .stdProfileIdc = STD_VIDEO_H265_PROFILE_IDC_MAIN_10,
-+      };
-+      VkVideoEncodeH265CapabilitiesKHR h265_caps10{
-+          .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_CAPABILITIES_KHR,
-+      };
-+      VkVideoEncodeCapabilitiesKHR enc_caps10{
-+          .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR,
-+          .pNext = &h265_caps10,
-+      };
-+      caps->encode_hevc_10bit = QueryProfileCap(
-+          vk_dev, procs, VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR, &p10,
-+          &enc_caps10, VK_VIDEO_COMPONENT_BIT_DEPTH_10_BIT_KHR);
-+    }
-+    if (has_ext(VK_KHR_VIDEO_ENCODE_AV1_EXTENSION_NAME)) {
-+      VkVideoEncodeAV1ProfileInfoKHR p{
-+          .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_PROFILE_INFO_KHR,
-+          .stdProfile = STD_VIDEO_AV1_PROFILE_MAIN,
-+      };
-+      VkVideoEncodeAV1CapabilitiesKHR av1_caps{
-+          .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_CAPABILITIES_KHR,
-+      };
-+      VkVideoEncodeCapabilitiesKHR enc_caps{
-+          .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR,
-+          .pNext = &av1_caps,
-+      };
-+      caps->encode_av1 = QueryProfileCap(
-+          vk_dev, procs, VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR, &p,
-+          &enc_caps);
-+
-+      VkVideoEncodeAV1CapabilitiesKHR av1_caps10{
-+          .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_CAPABILITIES_KHR,
-+      };
-+      VkVideoEncodeCapabilitiesKHR enc_caps10{
-+          .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR,
-+          .pNext = &av1_caps10,
-+      };
-+      caps->encode_av1_10bit = QueryProfileCap(
-+          vk_dev, procs, VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR, &p,
-+          &enc_caps10, VK_VIDEO_COMPONENT_BIT_DEPTH_10_BIT_KHR);
-+    }
-+  }
-+
-+  VLOG(1) << "VulkanVideoDevice probed capabilities: decode(h264="
-+          << caps->decode_h264.supported << " "
-+          << caps->decode_h264.max_size.ToString()
-+          << ", hevc=" << caps->decode_hevc.supported << " "
-+          << caps->decode_hevc.max_size.ToString()
-+          << ", hevc10=" << caps->decode_hevc_10bit.supported << " "
-+          << caps->decode_hevc_10bit.max_size.ToString()
-+          << ", vp9=" << caps->decode_vp9.supported << " "
-+          << caps->decode_vp9.max_size.ToString()
-+          << ", vp9_10=" << caps->decode_vp9_10bit.supported << " "
-+          << caps->decode_vp9_10bit.max_size.ToString()
-+          << ", av1=" << caps->decode_av1.supported << " "
-+          << caps->decode_av1.max_size.ToString()
-+          << ", av1_10=" << caps->decode_av1_10bit.supported << " "
-+          << caps->decode_av1_10bit.max_size.ToString()
-+          << ") encode(h264=" << caps->encode_h264.supported << " "
-+          << caps->encode_h264.max_size.ToString()
-+          << ", hevc=" << caps->encode_hevc.supported << " "
-+          << caps->encode_hevc.max_size.ToString()
-+          << ", hevc10=" << caps->encode_hevc_10bit.supported << " "
-+          << caps->encode_hevc_10bit.max_size.ToString()
-+          << ", av1=" << caps->encode_av1.supported << " "
-+          << caps->encode_av1.max_size.ToString()
-+          << ", av1_10=" << caps->encode_av1_10bit.supported << " "
-+          << caps->encode_av1_10bit.max_size.ToString() << ")"
-+          << " has_memory_budget="
-+          << (has_memory_budget_out ? *has_memory_budget_out : false);
-+}
-+
-+int GetMaxConcurrentDecodersCap() {
-+  static const int kCap = []() {
-+    constexpr int kDefaultCap = 32;
-+    constexpr int kMinCap = 1;
-+    constexpr int kMaxCap = 128;
-+    const char* env = std::getenv("VULCANIUM_MAX_DECODERS");
-+    if (!env || !*env) {
-+      return kDefaultCap;
-+    }
-+    int parsed = 0;
-+    if (!base::StringToInt(env, &parsed)) {
-+      return kDefaultCap;
-+    }
-+    return std::clamp(parsed, kMinCap, kMaxCap);
-+  }();
-+  return kCap;
-+}
-+
-+NO_SANITIZE("cfi") __attribute__((noinline))
-+VulkanVramBudget QueryDeviceLocalVramBudget(AVVulkanDeviceContext* vk_dev,
-+                                            const VkCopyInfo& info) {
-+  VulkanVramBudget out;
-+  out.total_device_local_bytes = info.total_device_local_vram_bytes;
-+  if (!vk_dev || !vk_dev->phys_dev || !info.has_memory_budget ||
-+      !info.procs.vkGetPhysicalDeviceMemoryProperties2) {
-+    return out;
-+  }
-+
-+  VkPhysicalDeviceMemoryBudgetPropertiesEXT budget_props{
-+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT,
-+  };
-+  VkPhysicalDeviceMemoryProperties2 mem_props2{
-+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2,
-+      .pNext = &budget_props,
-+  };
-+  info.procs.vkGetPhysicalDeviceMemoryProperties2(vk_dev->phys_dev, &mem_props2);
-+
-+  uint64_t total_budget = 0;
-+  uint64_t total_usage = 0;
-+  uint64_t total_available = 0;
-+  const uint32_t heap_count = std::min<uint32_t>(
-+      mem_props2.memoryProperties.memoryHeapCount, VK_MAX_MEMORY_HEAPS);
-+  for (uint32_t i = 0; i < heap_count; ++i) {
-+    if ((mem_props2.memoryProperties.memoryHeaps[i].flags &
-+         VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) == 0) {
-+      continue;
-+    }
-+    const uint64_t budget = budget_props.heapBudget[i];
-+    const uint64_t usage = budget_props.heapUsage[i];
-+    total_budget += budget;
-+    total_usage += usage;
-+    total_available += (budget > usage ? budget - usage : 0ULL);
-+  }
-+
-+  if (total_budget > 0) {
-+    out.budget_bytes = total_budget;
-+    out.usage_bytes = total_usage;
-+    out.available_bytes = total_available;
-+    out.live_budget_supported = true;
-+  }
-+  return out;
-+}
-+
-+}  // namespace
-+
-+// static
-+VulkanVideoDevice* VulkanVideoDevice::GetInstance() {
-+  static base::NoDestructor<VulkanVideoDevice> instance;
-+  return instance.get();
-+}
-+
-+bool VulkanVideoDevice::EnsureInitializedLocked() {
-+  if (!device_ctx_) {
-+    AVDictionary* opts = nullptr;
-+    av_dict_set(&opts, "device_extensions",
-+                VK_KHR_EXTERNAL_FENCE_FD_EXTENSION_NAME, 0);
-+    int err = av_hwdevice_ctx_create(&device_ctx_, AV_HWDEVICE_TYPE_VULKAN,
-+                                     nullptr, opts, 0);
-+    av_dict_free(&opts);
-+    if (err < 0 || !device_ctx_) {
-+      err = av_hwdevice_ctx_create(&device_ctx_, AV_HWDEVICE_TYPE_VULKAN,
-+                                   nullptr, nullptr, 0);
-+    }
-+    if (err < 0 || !device_ctx_) {
-+      LOG(ERROR) << "VulkanVideoDevice: av_hwdevice_ctx_create failed: "
-+                 << AVErrorToString(err);
-+      caps_.probed = true;
-+      return false;
-+    }
-+  }
-+  if (!copy_info_attempted_) {
-+    copy_info_attempted_ = true;
-+    auto* dev_ctx = reinterpret_cast<AVHWDeviceContext*>(device_ctx_->data);
-+    auto* vk_dev =
-+        dev_ctx ? static_cast<AVVulkanDeviceContext*>(dev_ctx->hwctx) : nullptr;
-+    InitCopyInfo(vk_dev, &copy_info_);
-+    ProbeVideoCapabilities(vk_dev, copy_info_.procs, &caps_,
-+                           &copy_info_.has_memory_budget);
-+    VLOG(1) << "VulkanVideoDevice VRAM total="
-+            << (copy_info_.total_device_local_vram_bytes / (1024 * 1024))
-+            << " MiB has_memory_budget=" << copy_info_.has_memory_budget;
-+  }
-+  return true;
-+}
-+
-+AVBufferRef* VulkanVideoDevice::AcquireDevice() {
-+  base::AutoLock lock(lock_);
-+  if (!EnsureInitializedLocked()) {
-+    return nullptr;
-+  }
-+  return av_buffer_ref(device_ctx_);
-+}
-+
-+const VulkanVideoCapabilities& VulkanVideoDevice::GetCapabilities() {
-+  base::AutoLock lock(lock_);
-+  EnsureInitializedLocked();
-+  return caps_;
-+}
-+
-+VulkanVramBudget VulkanVideoDevice::QueryVramBudget() {
-+  AVVulkanDeviceContext* vk_dev = nullptr;
-+  {
-+    base::AutoLock lock(lock_);
-+    if (!EnsureInitializedLocked() || !device_ctx_) {
-+      return VulkanVramBudget{};
-+    }
-+    auto* dev_ctx = reinterpret_cast<AVHWDeviceContext*>(device_ctx_->data);
-+    vk_dev =
-+        dev_ctx ? static_cast<AVVulkanDeviceContext*>(dev_ctx->hwctx) : nullptr;
-+  }
-+  return QueryDeviceLocalVramBudget(vk_dev, copy_info_);
-+}
-+
-+bool VulkanVideoDevice::TryAcquireDecoderAdmission(
-+    uint64_t estimated_bytes,
-+    int* active_decoders_out,
-+    VulkanVramBudget* budget_out) {
-+  AVVulkanDeviceContext* vk_dev = nullptr;
-+  {
-+    base::AutoLock lock(lock_);
-+    if (!EnsureInitializedLocked() || !device_ctx_) {
-+      return false;
-+    }
-+    auto* dev_ctx = reinterpret_cast<AVHWDeviceContext*>(device_ctx_->data);
-+    vk_dev =
-+        dev_ctx ? static_cast<AVVulkanDeviceContext*>(dev_ctx->hwctx) : nullptr;
-+    if (!vk_dev) {
-+      return false;
-+    }
-+  }
-+
-+  base::AutoLock admission_lock(admission_lock_);
-+  const VulkanVramBudget budget = QueryDeviceLocalVramBudget(vk_dev, copy_info_);
-+  if (budget_out) {
-+    *budget_out = budget;
-+  }
-+  if (active_decoders_ >= GetMaxConcurrentDecodersCap()) {
-+    if (active_decoders_out) {
-+      *active_decoders_out = active_decoders_;
-+    }
-+    return false;
-+  }
-+
-+  bool admitted = false;
-+  if (budget.live_budget_supported && budget.budget_bytes > 0) {
-+    constexpr uint64_t kMinHeadroomBytes = uint64_t{128} * 1024 * 1024;
-+    constexpr uint64_t kMaxHeadroomBytes = uint64_t{512} * 1024 * 1024;
-+    const uint64_t headroom =
-+        budget.total_device_local_bytes > 0
-+            ? std::clamp<uint64_t>(budget.total_device_local_bytes / 8,
-+                                   kMinHeadroomBytes, kMaxHeadroomBytes)
-+            : kMinHeadroomBytes;
-+    const uint64_t effective_available =
-+        budget.available_bytes > pending_unallocated_vram_bytes_
-+            ? budget.available_bytes - pending_unallocated_vram_bytes_
-+            : 0ULL;
-+    admitted = (effective_available >= estimated_bytes + headroom);
-+  } else if (budget.total_device_local_bytes > 0) {
-+    const uint64_t max_static_vram =
-+        (budget.total_device_local_bytes * 40ULL) / 100ULL;
-+    admitted = (total_estimated_vram_bytes_ + estimated_bytes <= max_static_vram);
-+  } else {
-+    admitted = (active_decoders_ < 8);
-+  }
-+
-+  if (!admitted) {
-+    if (active_decoders_out) {
-+      *active_decoders_out = active_decoders_;
-+    }
-+    return false;
-+  }
-+
-+  ++active_decoders_;
-+  total_estimated_vram_bytes_ += estimated_bytes;
-+  pending_unallocated_vram_bytes_ += estimated_bytes;
-+  if (active_decoders_out) {
-+    *active_decoders_out = active_decoders_;
-+  }
-+  return true;
-+}
-+
-+void VulkanVideoDevice::NotifyDecoderVramAllocated(
-+    uint64_t newly_allocated_bytes) {
-+  base::AutoLock admission_lock(admission_lock_);
-+  if (pending_unallocated_vram_bytes_ > newly_allocated_bytes) {
-+    pending_unallocated_vram_bytes_ -= newly_allocated_bytes;
-+  } else {
-+    pending_unallocated_vram_bytes_ = 0;
-+  }
-+}
-+
-+void VulkanVideoDevice::ReleaseDecoderAdmission(
-+    uint64_t reserved_bytes,
-+    uint64_t remaining_pending_bytes) {
-+  base::AutoLock admission_lock(admission_lock_);
-+  if (active_decoders_ > 0) {
-+    --active_decoders_;
-+  }
-+  if (total_estimated_vram_bytes_ > reserved_bytes) {
-+    total_estimated_vram_bytes_ -= reserved_bytes;
-+  } else {
-+    total_estimated_vram_bytes_ = 0;
-+  }
-+  if (pending_unallocated_vram_bytes_ > remaining_pending_bytes) {
-+    pending_unallocated_vram_bytes_ -= remaining_pending_bytes;
-+  } else {
-+    pending_unallocated_vram_bytes_ = 0;
-+  }
-+}
-+
-+void VulkanVideoDevice::WatchSyncFdReadable(
-+    base::ScopedFD fd,
-+    scoped_refptr<base::SequencedTaskRunner> reply_runner,
-+    base::OnceClosure on_readable) {
-+  if (!fd.is_valid() || !reply_runner || !on_readable) {
-+    return;
-+  }
-+  scoped_refptr<base::SequencedTaskRunner> io_runner;
-+  if (fence_io_ready_.load(std::memory_order_acquire)) {
-+    io_runner = fence_io_runner_;
-+  } else {
-+    base::AutoLock lock(fence_io_lock_);
-+    if (!fence_io_thread_) {
-+      fence_io_thread_ = std::make_unique<base::Thread>("VulkanFenceIO");
-+      base::Thread::Options opts(base::MessagePumpType::IO, 0);
-+      if (!fence_io_thread_->StartWithOptions(std::move(opts))) {
-+        fence_io_thread_.reset();
-+      }
-+    }
-+    if (fence_io_thread_) {
-+      fence_io_runner_ = fence_io_thread_->task_runner();
-+      io_runner = fence_io_runner_;
-+    }
-+    fence_io_ready_.store(true, std::memory_order_release);
-+  }
-+  if (!io_runner) {
-+    reply_runner->PostTask(FROM_HERE, std::move(on_readable));
-+    return;
-+  }
-+
-+  struct SyncFdWatch {
-+    base::ScopedFD fd;
-+    scoped_refptr<base::SequencedTaskRunner> reply_runner;
-+    base::OnceClosure on_readable;
-+    std::unique_ptr<base::FileDescriptorWatcher::Controller> controller;
-+  };
-+  auto* watch = new SyncFdWatch{std::move(fd), std::move(reply_runner),
-+                                std::move(on_readable), nullptr};
-+  io_runner->PostTask(
-+      FROM_HERE,
-+      base::BindOnce(
-+          [](SyncFdWatch* w) {
-+            w->controller = base::FileDescriptorWatcher::WatchReadable(
-+                w->fd.get(),
-+                base::BindRepeating(
-+                    [](SyncFdWatch* sw) {
-+                      sw->controller.reset();
-+                      sw->fd.reset();
-+                      sw->reply_runner->PostTask(FROM_HERE,
-+                                                 std::move(sw->on_readable));
-+                      delete sw;
-+                    },
-+                    w));
-+            if (!w->controller) {
-+              w->fd.reset();
-+              w->reply_runner->PostTask(FROM_HERE, std::move(w->on_readable));
-+              delete w;
-+            }
-+          },
-+          watch));
-+}
-+
-+std::optional<bool> VulkanVideoDevice::LookupEncodeImportModifier(
-+    uint64_t modifier,
-+    bool disjoint,
-+    uint32_t vk_format) {
-+  base::AutoLock lock(encode_mod_cache_lock_);
-+  auto it = encode_import_modifier_cache_.find(
-+      std::make_tuple(modifier, disjoint, vk_format));
-+  if (it == encode_import_modifier_cache_.end()) {
-+    return std::nullopt;
-+  }
-+  return it->second;
-+}
-+
-+void VulkanVideoDevice::CacheEncodeImportModifier(uint64_t modifier,
-+                                                  bool disjoint,
-+                                                  uint32_t vk_format,
-+                                                  bool supported) {
-+  base::AutoLock lock(encode_mod_cache_lock_);
-+  encode_import_modifier_cache_.emplace(
-+      std::make_tuple(modifier, disjoint, vk_format), supported);
-+}
-+
-+NO_SANITIZE("cfi") __attribute__((noinline))
-+bool CreateCopyCmdResources(AVVulkanDeviceContext* vk_dev,
-+                            const VkCopyInfo& info,
-+                            VkCommandPool* pool_out,
-+                            VkCommandBuffer* buf_out,
-+                            VkFence* fence_out,
-+                            bool export_sync_fd,
-+                            uint32_t queue_family_override) {
-+  if (!vk_dev || !vk_dev->act_dev || !info.procs_ready) {
-+    return false;
-+  }
-+  const auto& p = info.procs;
-+  const uint32_t qf = (queue_family_override != UINT32_MAX)
-+                          ? queue_family_override
-+                          : info.copy_queue_family;
-+  VkCommandPoolCreateInfo cpci{
-+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
-+      .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT,
-+      .queueFamilyIndex = qf,
-+  };
-+  VkCommandPool pool = VK_NULL_HANDLE;
-+  if (p.vkCreateCommandPool(vk_dev->act_dev, &cpci, nullptr, &pool) !=
-+      VK_SUCCESS) {
-+    return false;
-+  }
-+
-+  VkCommandBufferAllocateInfo cbai{
-+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-+      .commandPool = pool,
-+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-+      .commandBufferCount = 1,
-+  };
-+  VkCommandBuffer cb = VK_NULL_HANDLE;
-+  if (p.vkAllocateCommandBuffers(vk_dev->act_dev, &cbai, &cb) != VK_SUCCESS) {
-+    p.vkDestroyCommandPool(vk_dev->act_dev, pool, nullptr);
-+    return false;
-+  }
-+
-+  VkExportFenceCreateInfo efci{
-+      .sType = VK_STRUCTURE_TYPE_EXPORT_FENCE_CREATE_INFO,
-+      .handleTypes = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT,
-+  };
-+  VkFenceCreateInfo fci{
-+      .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
-+      .pNext = (export_sync_fd && info.has_sync_fd_fence) ? &efci : nullptr,
-+  };
-+  VkFence fence = VK_NULL_HANDLE;
-+  if (p.vkCreateFence(vk_dev->act_dev, &fci, nullptr, &fence) != VK_SUCCESS) {
-+    if (fci.pNext) {
-+      fci.pNext = nullptr;
-+      if (p.vkCreateFence(vk_dev->act_dev, &fci, nullptr, &fence) !=
-+          VK_SUCCESS) {
-+        p.vkDestroyCommandPool(vk_dev->act_dev, pool, nullptr);
-+        return false;
-+      }
-+    } else {
-+      p.vkDestroyCommandPool(vk_dev->act_dev, pool, nullptr);
-+      return false;
-+    }
-+  }
-+
-+  *pool_out = pool;
-+  *buf_out = cb;
-+  *fence_out = fence;
-+  return true;
-+}
-+
-+NO_SANITIZE("cfi") __attribute__((noinline))
-+base::ScopedFD ExportFenceSyncFd(AVVulkanDeviceContext* vk_dev,
-+                                 const VkCopyProcs& procs,
-+                                 VkFence fence,
-+                                 bool* already_signaled_out) {
-+  if (already_signaled_out) {
-+    *already_signaled_out = false;
-+  }
-+  if (!vk_dev || !vk_dev->act_dev || fence == VK_NULL_HANDLE ||
-+      !procs.vkGetFenceFdKHR) {
-+    return base::ScopedFD();
-+  }
-+  VkFenceGetFdInfoKHR get_fd{
-+      .sType = VK_STRUCTURE_TYPE_FENCE_GET_FD_INFO_KHR,
-+      .fence = fence,
-+      .handleType = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT,
-+  };
-+  int fd = -1;
-+  if (procs.vkGetFenceFdKHR(vk_dev->act_dev, &get_fd, &fd) != VK_SUCCESS) {
-+    return base::ScopedFD();
-+  }
-+  if (fd < 0) {
-+    // Per VK_KHR_external_fence_fd, exporting SYNC_FD from an already-signaled
-+    // fence resets the fence and may return fd == -1.
-+    if (already_signaled_out) {
-+      *already_signaled_out = true;
-+    }
-+    return base::ScopedFD();
-+  }
-+  return base::ScopedFD(fd);
-+}
-+
-+NO_SANITIZE("cfi") __attribute__((noinline))
-+void DestroyCopyCmdResources(AVVulkanDeviceContext* vk_dev,
-+                             const VkCopyProcs& procs,
-+                             VkCommandPool pool,
-+                             VkFence fence) {
-+  if (!vk_dev || !vk_dev->act_dev) {
-+    return;
-+  }
-+  if (fence != VK_NULL_HANDLE && procs.vkDestroyFence) {
-+    procs.vkDestroyFence(vk_dev->act_dev, fence, nullptr);
-+  }
-+  if (pool != VK_NULL_HANDLE && procs.vkDestroyCommandPool) {
-+    procs.vkDestroyCommandPool(vk_dev->act_dev, pool, nullptr);
-+  }
-+}
-+
-+NO_SANITIZE("cfi") __attribute__((noinline))
-+VkResult GetFenceStatus(AVVulkanDeviceContext* vk_dev,
-+                        const VkCopyProcs& procs,
-+                        VkFence fence) {
-+  if (!vk_dev || !vk_dev->act_dev || fence == VK_NULL_HANDLE ||
-+      !procs.vkGetFenceStatus) {
-+    return VK_ERROR_INITIALIZATION_FAILED;
-+  }
-+  return procs.vkGetFenceStatus(vk_dev->act_dev, fence);
-+}
-+
-+NO_SANITIZE("cfi") __attribute__((noinline))
-+VkResult WaitForFence(AVVulkanDeviceContext* vk_dev,
-+                      const VkCopyProcs& procs,
-+                      VkFence fence,
-+                      uint64_t timeout_ns) {
-+  if (!vk_dev || !vk_dev->act_dev || fence == VK_NULL_HANDLE ||
-+      !procs.vkWaitForFences) {
-+    return VK_ERROR_INITIALIZATION_FAILED;
-+  }
-+  return procs.vkWaitForFences(vk_dev->act_dev, 1, &fence, VK_TRUE,
-+                               timeout_ns);
-+}
-+
-+NO_SANITIZE("cfi") __attribute__((noinline))
-+void CleanupVkImageMemory(AVVulkanDeviceContext* vk_dev,
-+                          const VkCopyProcs& procs,
-+                          VkImage img,
-+                          VkDeviceMemory mem) {
-+  if (!vk_dev || !vk_dev->act_dev) {
-+    return;
-+  }
-+  if (img != VK_NULL_HANDLE && procs.vkDestroyImage) {
-+    procs.vkDestroyImage(vk_dev->act_dev, img, nullptr);
-+  }
-+  if (mem != VK_NULL_HANDLE && procs.vkFreeMemory) {
-+    procs.vkFreeMemory(vk_dev->act_dev, mem, nullptr);
-+  }
-+}
-+
-+}  // namespace media
---- /dev/null
 +++ b/media/gpu/vulkan/vulkan_video_decoder.h
-@@ -0,0 +1,133 @@
+@@ -0,0 +1,136 @@
 +// Copyright 2026 The Vulcanium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -1495,8 +130,9 @@
 +  void Reset(base::OnceClosure closure) override;
 +
 + private:
-+  bool ConfigureVulkanDecoder(const VideoDecoderConfig& config);
-+  void ReleaseResources();
++  bool ConfigureVulkanDecoder(const VideoDecoderConfig& config,
++                              bool low_delay);
++  void ReleaseResources(bool preserve_copy_cmds = false);
 +  void ReleaseIdleOutputSlots(size_t keep_slots = 0);
 +  bool DrainDecodedFrames();
 +  void DrainPendingEmits(bool wait_all);
@@ -1538,6 +174,8 @@
 +  uint64_t zero_wait_emits_ = 0;
 +  uint64_t waited_emits_ = 0;
 +  bool logged_async_copy_ = false;
++  bool low_delay_ = false;
++  bool logged_decode_path_ = false;
 +  bool has_decoder_slot_ = false;
 +  uint64_t reserved_vram_bytes_ = 0;
 +  uint64_t pending_dpb_vram_bytes_ = 0;
@@ -1553,7 +191,7 @@
 +#endif  // MEDIA_GPU_VULKAN_VULKAN_VIDEO_DECODER_H_
 --- /dev/null
 +++ b/media/gpu/vulkan/vulkan_video_decoder.cc
-@@ -0,0 +1,2720 @@
+@@ -0,0 +1,2890 @@
 +// Copyright 2026 The Vulcanium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -1625,10 +263,95 @@
 +#include <libavutil/hwcontext.h>
 +#include <libavutil/hwcontext_drm.h>
 +#include <libavutil/hwcontext_vulkan.h>
++#include <libavutil/mastering_display_metadata.h>
 +#include <libavutil/pixfmt.h>
 +}
 +
 +namespace media {
++
++namespace {
++
++struct ScopedVkQueueLock {
++  AVVulkanDeviceContext* vk_dev;
++  AVHWDeviceContext* dev_ctx;
++  uint32_t qf;
++  NO_SANITIZE("cfi") ScopedVkQueueLock(AVVulkanDeviceContext* vk,
++                                       AVHWDeviceContext* dev,
++                                       uint32_t queue_family)
++      : vk_dev(vk), dev_ctx(dev), qf(queue_family) {
++#if FF_API_VULKAN_SYNC_QUEUES
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++    if (vk_dev && vk_dev->lock_queue) {
++      vk_dev->lock_queue(dev_ctx, qf, 0);
++    }
++#pragma clang diagnostic pop
++#endif
++  }
++  NO_SANITIZE("cfi") ~ScopedVkQueueLock() {
++#if FF_API_VULKAN_SYNC_QUEUES
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++    if (vk_dev && vk_dev->unlock_queue) {
++      vk_dev->unlock_queue(dev_ctx, qf, 0);
++    }
++#pragma clang diagnostic pop
++#endif
++  }
++};
++
++gfx::HDRMetadata ExtractHdrMetadata(const AVFrame* av_frame,
++                                    const gfx::HDRMetadata& fallback) {
++  gfx::HDRMetadata hdr = fallback;
++  if (!av_frame) {
++    return hdr;
++  }
++  if (const AVFrameSideData* mdm_sd = av_frame_get_side_data(
++          av_frame, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA);
++      mdm_sd && mdm_sd->size >= sizeof(AVMasteringDisplayMetadata)) {
++    const auto* mdm =
++        reinterpret_cast<const AVMasteringDisplayMetadata*>(mdm_sd->data);
++    skhdr::MasteringDisplayColorVolume mdcv;
++    if (hdr.HasMDCV()) {
++      mdcv = hdr.GetMDCV();
++    }
++    if (mdm->has_primaries) {
++      mdcv.fDisplayPrimaries = {
++          static_cast<float>(av_q2d(mdm->display_primaries[0][0])),
++          static_cast<float>(av_q2d(mdm->display_primaries[0][1])),
++          static_cast<float>(av_q2d(mdm->display_primaries[1][0])),
++          static_cast<float>(av_q2d(mdm->display_primaries[1][1])),
++          static_cast<float>(av_q2d(mdm->display_primaries[2][0])),
++          static_cast<float>(av_q2d(mdm->display_primaries[2][1])),
++          static_cast<float>(av_q2d(mdm->white_point[0])),
++          static_cast<float>(av_q2d(mdm->white_point[1])),
++      };
++    }
++    if (mdm->has_luminance) {
++      mdcv.fMaximumDisplayMasteringLuminance =
++          static_cast<float>(av_q2d(mdm->max_luminance));
++      mdcv.fMinimumDisplayMasteringLuminance =
++          static_cast<float>(av_q2d(mdm->min_luminance));
++    }
++    if (mdm->has_primaries || mdm->has_luminance) {
++      hdr.SetMDCV(mdcv);
++    }
++  }
++  if (const AVFrameSideData* cll_sd = av_frame_get_side_data(
++          av_frame, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL);
++      cll_sd && cll_sd->size >= sizeof(AVContentLightMetadata)) {
++    const auto* cll =
++        reinterpret_cast<const AVContentLightMetadata*>(cll_sd->data);
++    if (cll->MaxCLL > 0 || cll->MaxFALL > 0) {
++      hdr.SetCLLI(skhdr::ContentLightLevelInformation::MakeUint16(
++          static_cast<uint16_t>(std::min<unsigned>(cll->MaxCLL, 65535u)),
++          static_cast<uint16_t>(std::min<unsigned>(cll->MaxFALL, 65535u))));
++    }
++  }
++  return hdr;
++}
++
++}  // namespace
 +
 +NO_SANITIZE("cfi") __attribute__((noinline))
 +bool ResolveAngleVkFenceProcs(VkDevice* out_device,
@@ -2102,6 +825,19 @@
 +    WaitForAngleFenceOnGpuThread(std::move(done_cb));
 +  }
 +
++  bool NeedsFencePollOnGpuThread() const {
++    if (!pending_vk_fences_.empty() ||
++        pending_graphite_fences_.load(std::memory_order_acquire) > 0) {
++      return true;
++    }
++    for (const auto& entry : pending_angle_fences_) {
++      if (!entry.already_signaled && !entry.sync_fd.is_valid()) {
++        return true;
++      }
++    }
++    return false;
++  }
++
 +  void ScheduleFencePollOnGpuThread(bool reset_backoff) {
 +    if (reset_backoff) {
 +      poll_backoff_shift_ = 0;
@@ -2109,8 +845,7 @@
 +    if (fence_poll_timer_.IsRunning()) {
 +      return;
 +    }
-+    if (!pending_vk_fences_.empty() || !pending_angle_fences_.empty() ||
-+        pending_graphite_fences_.load(std::memory_order_acquire) > 0) {
++    if (NeedsFencePollOnGpuThread()) {
 +      fence_poll_timer_.Start(
 +          FROM_HERE, base::Milliseconds(1 << poll_backoff_shift_),
 +          base::BindOnce(&GpuSlotSync::PollPendingFencesOnGpuThread,
@@ -2225,8 +960,7 @@
 +      poll_backoff_shift_ = std::min<uint32_t>(poll_backoff_shift_ + 1, 2u);
 +    }
 +
-+    if (!pending_vk_fences_.empty() || !pending_angle_fences_.empty() ||
-+        pending_graphite_fences_.load(std::memory_order_acquire) > 0) {
++    if (NeedsFencePollOnGpuThread()) {
 +      ScheduleFencePollOnGpuThread(/*reset_backoff=*/false);
 +    }
 +
@@ -2273,15 +1007,15 @@
 +  const int64_t pixels =
 +      int64_t{coded_size.width()} * int64_t{coded_size.height()};
 +  if (pixels <= 1920LL * 1088LL) {
-+    return 12;
++    return 16;
 +  }
 +  if (pixels <= 2560LL * 1472LL) {
-+    return 10;
++    return 14;
 +  }
 +  if (pixels <= 4096LL * 2304LL) {
-+    return 8;
++    return 12;
 +  }
-+  return 6;
++  return 8;
 +}
 +
 +struct DecoderVramEstimate {
@@ -3102,12 +1836,10 @@
 +      .signalSemaphoreCount = sem_count,
 +      .pSignalSemaphores = sem_count > 0 ? sems : nullptr,
 +  };
-+  if (vk_dev->lock_queue) {
-+    vk_dev->lock_queue(frames_ctx->device_ctx, qf, 0);
-+  }
-+  VkResult sr = p.vkQueueSubmit(queue, 1, &si, fence);
-+  if (vk_dev->unlock_queue) {
-+    vk_dev->unlock_queue(frames_ctx->device_ctx, qf, 0);
++  VkResult sr = VK_ERROR_UNKNOWN;
++  {
++    ScopedVkQueueLock lock(vk_dev, frames_ctx->device_ctx, qf);
++    sr = p.vkQueueSubmit(queue, 1, &si, fence);
 +  }
 +  if (sr == VK_SUCCESS) {
 +    src_vk->layout[0] = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
@@ -3367,7 +2099,8 @@
 +  if (initialized_ && codec_context_ && config_.codec() == config.codec() &&
 +      config_.profile() == config.profile() &&
 +      config_.coded_size() == config.coded_size() &&
-+      config_.extra_data() == config.extra_data()) {
++      config_.extra_data() == config.extra_data() &&
++      low_delay_ == low_delay) {
 +    DiscardPendingEmits();
 +    if (frame_converter_) {
 +      frame_converter_->AbortPendingFrames();
@@ -3376,6 +2109,7 @@
 +    config_ = config;
 +    output_cb_ = output_cb;
 +    eos_reached_ = false;
++    logged_decode_path_ = false;
 +    if (media_log_) {
 +      media_log_->SetProperty<MediaLogProperty::kVideoDecoderName>(
 +          GetDecoderType());
@@ -3385,12 +2119,14 @@
 +    return;
 +  }
 +
-+  if (!ConfigureVulkanDecoder(config)) {
++  if (!ConfigureVulkanDecoder(config, low_delay)) {
 +    std::move(bound_init_cb).Run(DecoderStatus::Codes::kUnsupportedConfig);
 +    return;
 +  }
 +
 +  config_ = config;
++  low_delay_ = low_delay;
++  logged_decode_path_ = false;
 +  output_cb_ = output_cb;
 +  if (frame_converter_ && !converter_initialized_) {
 +    frame_converter_->Initialize(
@@ -3410,16 +2146,21 @@
 +    MEDIA_LOG(INFO, media_log_)
 +        << "Initialized VulkanVideoDecoder for "
 +        << GetCodecName(config.codec()) << " ("
-+        << config.coded_size().ToString() << ")";
++        << config.coded_size().ToString() << (low_delay ? ", low_delay=1" : "")
++        << ")";
 +  }
 +  std::move(bound_init_cb).Run(DecoderStatus::Codes::kOk);
 +}
 +
 +bool VulkanVideoDecoder::ConfigureVulkanDecoder(
-+    const VideoDecoderConfig& config) {
-+  ReleaseResources();
++    const VideoDecoderConfig& config,
++    bool low_delay) {
++  const bool had_device = (hw_device_ctx_ != nullptr);
++  ReleaseResources(/*preserve_copy_cmds=*/had_device);
 +
-+  hw_device_ctx_ = VulkanVideoDevice::GetInstance()->AcquireDevice();
++  if (!hw_device_ctx_) {
++    hw_device_ctx_ = VulkanVideoDevice::GetInstance()->AcquireDevice();
++  }
 +  if (!hw_device_ctx_) {
 +    ReleaseResources();
 +    return false;
@@ -3468,6 +2209,10 @@
 +  codec_context_->hw_device_ctx = av_buffer_ref(hw_device_ctx_);
 +  codec_context_->get_format = GetVulkanHwFormat;
 +  codec_context_->pkt_timebase = AVRational{1, 1000000};
++  if (low_delay) {
++    codec_context_->flags |= AV_CODEC_FLAG_LOW_DELAY;
++    codec_context_->flags2 |= AV_CODEC_FLAG2_FAST;
++  }
 +
 +  const AVCodec* codec = avcodec_find_decoder(codec_context_->codec_id);
 +  if (!codec) {
@@ -3484,12 +2229,12 @@
 +    return false;
 +  }
 +  VLOG(1) << "VulkanVideoDecoder: initialized " << codec->name << " for "
-+          << GetCodecName(config.codec());
++          << GetCodecName(config.codec()) << " (low_delay=" << low_delay << ")";
 +
 +  return true;
 +}
 +
-+void VulkanVideoDecoder::ReleaseResources() {
++void VulkanVideoDecoder::ReleaseResources(bool preserve_copy_cmds) {
 +  idle_slot_trim_timer_.Stop();
 +  if (zero_wait_emits_ > 0 || waited_emits_ > 0) {
 +    VLOG(1) << "VulkanVideoDecoder copy stats: zero_wait=" << zero_wait_emits_
@@ -3503,28 +2248,31 @@
 +  codec_context_.reset();
 +  av_packet_free(&reusable_packet_);
 +  av_frame_free(&reusable_hw_frame_);
-+  if (copy_state_) {
-+    if (hw_device_ctx_) {
-+      auto* dev_ctx = reinterpret_cast<AVHWDeviceContext*>(hw_device_ctx_->data);
-+      auto* vk_dev =
-+          dev_ctx ? static_cast<AVVulkanDeviceContext*>(dev_ctx->hwctx)
-+                  : nullptr;
-+      const auto* copy_info = VulkanVideoDevice::GetInstance()->GetCopyInfo();
-+      if (vk_dev && copy_info && copy_info->procs_ready) {
-+        for (auto& cmd : copy_state_->cmds) {
-+          DestroyCopyCmdResources(vk_dev, copy_info->procs, cmd.cmd_pool,
-+                                  cmd.fence);
-+          cmd.cmd_pool = VK_NULL_HANDLE;
-+          cmd.cmd_buf = VK_NULL_HANDLE;
-+          cmd.fence = VK_NULL_HANDLE;
++  if (!preserve_copy_cmds) {
++    if (copy_state_) {
++      if (hw_device_ctx_) {
++        auto* dev_ctx =
++            reinterpret_cast<AVHWDeviceContext*>(hw_device_ctx_->data);
++        auto* vk_dev =
++            dev_ctx ? static_cast<AVVulkanDeviceContext*>(dev_ctx->hwctx)
++                    : nullptr;
++        const auto* copy_info = VulkanVideoDevice::GetInstance()->GetCopyInfo();
++        if (vk_dev && copy_info && copy_info->procs_ready) {
++          for (auto& cmd : copy_state_->cmds) {
++            DestroyCopyCmdResources(vk_dev, copy_info->procs, cmd.cmd_pool,
++                                    cmd.fence);
++            cmd.cmd_pool = VK_NULL_HANDLE;
++            cmd.cmd_buf = VK_NULL_HANDLE;
++            cmd.fence = VK_NULL_HANDLE;
++          }
 +        }
 +      }
++      copy_state_.reset();
 +    }
-+    copy_state_.reset();
-+  }
-+  if (hw_device_ctx_) {
-+    av_buffer_unref(&hw_device_ctx_);
-+    hw_device_ctx_ = nullptr;
++    if (hw_device_ctx_) {
++      av_buffer_unref(&hw_device_ctx_);
++      hw_device_ctx_ = nullptr;
++    }
 +  }
 +  initialized_ = false;
 +  if (has_decoder_slot_) {
@@ -3858,11 +2606,13 @@
 +    }
 +  }
 +
++  const gfx::HDRMetadata hdr_metadata =
++      ExtractHdrMetadata(hw_frame, config_.hdr_metadata());
 +  const size_t max_pool_size = MaxOutputPoolSizeForFrame(coded_size);
 +  if (!chosen && copy_state_->slots.size() < max_pool_size) {
 +    auto new_slot = CreateDmabufSlot(
 +        hw_device_ctx_, vk_dev, *copy_info, w, h, pixel_format, visible_rect,
-+        natural_size, color_space, config_.hdr_metadata(), pts, gpu_slot_sync_);
++        natural_size, color_space, hdr_metadata, pts, gpu_slot_sync_);
 +    if (!new_slot) {
 +      return false;
 +    }
@@ -3893,7 +2643,7 @@
 +    }
 +    wrapped->set_timestamp(pts);
 +    wrapped->set_color_space(color_space);
-+    wrapped->set_hdr_metadata(config_.hdr_metadata());
++    wrapped->set_hdr_metadata(hdr_metadata);
 +    wrapped->metadata().power_efficient = true;
 +    chosen->sync_state->ResetForReuse();
 +    chosen->in_use = true;
@@ -3911,7 +2661,7 @@
 +    // buffer whose GPU backing is freed as soon as the frame is released.
 +    auto temp_slot = CreateDmabufSlot(
 +        hw_device_ctx_, vk_dev, *copy_info, w, h, pixel_format, visible_rect,
-+        natural_size, color_space, config_.hdr_metadata(), pts, gpu_slot_sync_);
++        natural_size, color_space, hdr_metadata, pts, gpu_slot_sync_);
 +    if (!temp_slot) {
 +      return false;
 +    }
@@ -4079,7 +2829,8 @@
 +                video_frame->metadata().tracking_token =
 +                    base::UnguessableToken::Create();
 +                video_frame->set_color_space(color_space);
-+                video_frame->set_hdr_metadata(config_.hdr_metadata());
++                video_frame->set_hdr_metadata(
++                    ExtractHdrMetadata(hw_frame, config_.hdr_metadata()));
 +                auto drm_sync_state = base::MakeRefCounted<SlotSyncState>();
 +                std::unique_ptr<AVFrame, ScopedPtrAVFreeFrame> owned_drm_frame(
 +                    drm_frame);
@@ -4103,6 +2854,16 @@
 +                    current_unpooled_origin_ = nullptr;
 +                    current_unpooled_sync_state_.reset();
 +                  }
++                  VulkanVideoDevice::GetInstance()->RecordDecodeFrame(
++                      /*dmabuf_zero_copy=*/true);
++                  if (!logged_decode_path_) {
++                    logged_decode_path_ = true;
++                    if (media_log_) {
++                      MEDIA_LOG(INFO, media_log_)
++                          << "VulkanVideoDecoder active path: DMA-BUF zero-copy"
++                          << (low_delay_ ? " (low-delay)" : "");
++                    }
++                  }
 +                  return true;
 +                }
 +              }
@@ -4119,6 +2880,16 @@
 +  if (hw_frame->format == AV_PIX_FMT_VULKAN && frame_converter_) {
 +    if (EmitGpuCopyFrameAsync(hw_frame, pixel_format, visible_rect,
 +                              natural_size, color_space, pts)) {
++      VulkanVideoDevice::GetInstance()->RecordDecodeFrame(
++          /*dmabuf_zero_copy=*/true);
++      if (!logged_decode_path_) {
++        logged_decode_path_ = true;
++        if (media_log_) {
++          MEDIA_LOG(INFO, media_log_)
++              << "VulkanVideoDecoder active path: DMA-BUF zero-copy"
++              << (low_delay_ ? " (low-delay)" : "");
++        }
++      }
 +      return true;
 +    }
 +    static bool logged_fb = false;
@@ -4146,34 +2917,71 @@
 +  const bool sw_is_p010 = (sw_frame->format == AV_PIX_FMT_P010);
 +  const VideoPixelFormat sw_pixel_format =
 +      sw_is_p010 ? PIXEL_FORMAT_P010LE : PIXEL_FORMAT_NV12;
-+  auto video_frame = VideoFrame::CreateFrame(sw_pixel_format, coded_size,
-+                                             visible_rect, natural_size, pts);
-+  if (!video_frame) {
-+    av_frame_free(&sw_frame);
-+    return false;
++  scoped_refptr<VideoFrame> video_frame;
++  if (sw_frame->data[0] && sw_frame->data[1] && sw_frame->linesize[0] > 0 &&
++      sw_frame->linesize[1] > 0) {
++    const size_t y_stride = static_cast<size_t>(sw_frame->linesize[0]);
++    const size_t uv_stride = static_cast<size_t>(sw_frame->linesize[1]);
++    const size_t y_rows = static_cast<size_t>(coded_size.height());
++    const size_t uv_rows = static_cast<size_t>((coded_size.height() + 1) / 2);
++    video_frame = VideoFrame::WrapExternalYuvData(
++        sw_pixel_format, coded_size, visible_rect, natural_size, y_stride,
++        uv_stride,
++        UNSAFE_TODO(base::span<const uint8_t>(sw_frame->data[0],
++                                              y_stride * y_rows)),
++        UNSAFE_TODO(base::span<const uint8_t>(sw_frame->data[1],
++                                              uv_stride * uv_rows)),
++        pts);
++    if (video_frame) {
++      video_frame->AddDestructionObserver(base::BindOnce(
++          [](AVFrame* f) { av_frame_free(&f); }, sw_frame));
++      sw_frame = nullptr;
++    }
 +  }
++  if (!video_frame) {
++    video_frame = VideoFrame::CreateFrame(sw_pixel_format, coded_size,
++                                          visible_rect, natural_size, pts);
++    if (!video_frame) {
++      av_frame_free(&sw_frame);
++      return false;
++    }
 +
-+  // Copy Y and interleaved UV planes from transferred NV12/P010 frame.
-+  const int bpp = sw_is_p010 ? 2 : 1;
-+  for (int plane = 0; plane < 2; ++plane) {
-+    const uint8_t* src = sw_frame->data[plane];
-+    int src_stride = sw_frame->linesize[plane];
-+    uint8_t* dst = video_frame->writable_data(plane);
-+    int dst_stride = video_frame->stride(plane);
-+    int rows = (plane == 0) ? coded_size.height() : (coded_size.height() + 1) / 2;
-+    int expected_row_bytes =
-+        (plane == 0 ? coded_size.width() : ((coded_size.width() + 1) & ~1)) * bpp;
-+    int row_bytes = std::min({expected_row_bytes, src_stride, dst_stride});
-+    for (int y = 0; y < rows; ++y) {
-+      std::memcpy(dst + y * dst_stride, src + y * src_stride, row_bytes);
++    // Copy Y and interleaved UV planes from transferred NV12/P010 frame.
++    const int bpp = sw_is_p010 ? 2 : 1;
++    for (int plane = 0; plane < 2; ++plane) {
++      const uint8_t* src = sw_frame->data[plane];
++      int src_stride = sw_frame->linesize[plane];
++      uint8_t* dst = video_frame->writable_data(plane);
++      int dst_stride = video_frame->stride(plane);
++      int rows =
++          (plane == 0) ? coded_size.height() : (coded_size.height() + 1) / 2;
++      int expected_row_bytes =
++          (plane == 0 ? coded_size.width() : ((coded_size.width() + 1) & ~1)) *
++          bpp;
++      int row_bytes = std::min({expected_row_bytes, src_stride, dst_stride});
++      for (int y = 0; y < rows; ++y) {
++        std::memcpy(dst + y * dst_stride, src + y * src_stride, row_bytes);
++      }
 +    }
 +  }
 +
 +  video_frame->set_color_space(color_space);
-+  video_frame->set_hdr_metadata(config_.hdr_metadata());
++  video_frame->set_hdr_metadata(
++      ExtractHdrMetadata(hw_frame, config_.hdr_metadata()));
 +  video_frame->metadata().power_efficient = true;
-+  av_frame_free(&sw_frame);
++  if (sw_frame) {
++    av_frame_free(&sw_frame);
++  }
 +  DrainPendingEmits(/*wait_all=*/true);
++  VulkanVideoDevice::GetInstance()->RecordDecodeFrame(
++      /*dmabuf_zero_copy=*/false);
++  if (!logged_decode_path_) {
++    logged_decode_path_ = true;
++    if (media_log_) {
++      MEDIA_LOG(INFO, media_log_)
++          << "VulkanVideoDecoder active path: CPU fallback";
++    }
++  }
 +  output_cb_.Run(std::move(video_frame));
 +  return true;
 +}
@@ -4274,109 +3082,3 @@
 +}
 +
 +}  // namespace media
---- a/media/gpu/BUILD.gn
-+++ b/media/gpu/BUILD.gn
-@@ -179,6 +179,22 @@
-     }
-   }
- 
-+  if (is_linux && enable_vulkan) {
-+    sources += [
-+      "vulkan/vulkan_video_decoder.cc",
-+      "vulkan/vulkan_video_decoder.h",
-+      "vulkan/vulkan_video_device.cc",
-+      "vulkan/vulkan_video_device.h",
-+    ]
-+    deps += [
-+      "//third_party/ffmpeg",
-+      "//third_party/libyuv",
-+      "//third_party/vulkan-headers/src:vulkan_headers",
-+      "//gpu/vulkan",
-+      "//skia",
-+    ]
-+  }
-+
-   if (use_v4l2_codec) {
-     public_deps += [ "//media/gpu/v4l2" ]
-   }
---- a/media/mojo/services/gpu_mojo_media_client_linux.cc
-+++ b/media/mojo/services/gpu_mojo_media_client_linux.cc
-@@ -19,6 +19,9 @@
- #include "media/gpu/chromeos/platform_video_frame_pool.h"
- #include "media/gpu/chromeos/simple_video_frame_converter.h"
- #include "media/gpu/chromeos/video_decoder_pipeline.h"
-+#if BUILDFLAG(ENABLE_VULKAN)
-+#include "media/gpu/vulkan/vulkan_video_decoder.h"
-+#endif
- 
- namespace media {
- 
-@@ -166,6 +169,30 @@
-+ private:
-+  bool ShouldUseVulkanVideoDecode() const {
-+#if BUILDFLAG(ENABLE_VULKAN)
-+    if (!base::FeatureList::IsEnabled(kVulkanVideoDecode)) {
-+      return false;
-+    }
-+    static const bool has_vulkan_decode =
-+        !VulkanVideoDecoder::GetSupportedConfigs().empty();
-+    return has_vulkan_decode;
-+#else
-+    return false;
-+#endif
-+  }
-+
-  protected:
-   std::unique_ptr<VideoDecoder> CreatePlatformVideoDecoder(
-       VideoDecoderTraits& traits) final {
-+#if BUILDFLAG(ENABLE_VULKAN)
-+    if (ShouldUseVulkanVideoDecode()) {
-+      return std::make_unique<VulkanVideoDecoder>(
-+          traits.media_log->Clone(),
-+          MailboxVideoFrameConverter::Create(
-+              gpu_task_runner_, traits.get_command_buffer_stub_cb),
-+          gpu_task_runner_, traits.get_command_buffer_stub_cb);
-+    }
-+#endif
-+
-     const auto decoder_type =
-         GetActualPlatformDecoderImplementation(gpu_preferences_, gpu_info_);
-     // The browser process guarantees this CHECK.
-@@ -204,6 +231,12 @@
-       mojo::PendingRemote<mojom::VideoDecoder> oop_video_decoder,
-       base::OnceCallback<void(mojo::PendingRemote<mojom::VideoDecoder>)> cb)
-       final {
-+#if BUILDFLAG(ENABLE_VULKAN)
-+    if (ShouldUseVulkanVideoDecode()) {
-+      std::move(cb).Run(std::move(oop_video_decoder));
-+      return;
-+    }
-+#endif
-     switch (
-         GetActualPlatformDecoderImplementation(gpu_preferences_, gpu_info_)) {
-       case VideoDecoderType::kOutOfProcess:
-@@ -219,6 +252,11 @@
- 
-   std::optional<SupportedVideoDecoderConfigs>
-   GetPlatformSupportedVideoDecoderConfigs() final {
-+#if BUILDFLAG(ENABLE_VULKAN)
-+    if (ShouldUseVulkanVideoDecode()) {
-+      return VulkanVideoDecoder::GetSupportedConfigs();
-+    }
-+#endif
-     VideoDecoderType decoder_implementation =
-         GetActualPlatformDecoderImplementation(gpu_preferences_, gpu_info_);
-     base::UmaHistogramEnumeration("Media.VaapiLinux.SupportedVideoDecoder",
-@@ -235,6 +273,11 @@
-   }
- 
-   VideoDecoderType GetPlatformDecoderImplementationType() final {
-+#if BUILDFLAG(ENABLE_VULKAN)
-+    if (ShouldUseVulkanVideoDecode()) {
-+      return VideoDecoderType::kVulkan;
-+    }
-+#endif
-     // Determine the preferred decoder based purely on compile-time and run-time
-     // flags. This is not intended to determine whether the selected decoder can
-     // be successfully initialized or used to decode.
-
