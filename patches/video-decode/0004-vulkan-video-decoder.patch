@@ -1,3 +1,30 @@
+--- a/media/gpu/BUILD.gn
++++ b/media/gpu/BUILD.gn
+@@ -179,8 +179,24 @@
+     if (enable_vulkan) {
+       deps += [ "//gpu/vulkan" ]
+     }
+   }
+ 
++  if (is_linux && enable_vulkan) {
++    sources += [
++      "vulkan/vulkan_video_decoder.cc",
++      "vulkan/vulkan_video_decoder.h",
++      "vulkan/vulkan_video_device.cc",
++      "vulkan/vulkan_video_device.h",
++    ]
++    deps += [
++      "//third_party/ffmpeg",
++      "//third_party/libyuv",
++      "//third_party/vulkan-headers/src:vulkan_headers",
++      "//gpu/vulkan",
++      "//skia",
++    ]
++  }
++
+   if (use_v4l2_codec) {
+     public_deps += [ "//media/gpu/v4l2" ]
+   }
 --- a/media/base/decoder.h
 +++ b/media/base/decoder.h
 @@ -62,9 +62,10 @@
