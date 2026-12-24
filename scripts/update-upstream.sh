@@ -70,7 +70,7 @@ echo "chromium-$NEW_PKGVER-lite.tar.xz sha256 : $CHROMIUM_SHA"
 echo "ungoogled-chromium-$NEW_UC_VER.tar.gz sha256: $UC_SHA"
 [[ -n "$CRUBIT_REV" ]] && echo "CRUBIT_REVISION: $CRUBIT_REV"
 
-for pkg in vulcanium ungoogled-vulcanium helcanium; do
+for pkg in vulcanium ungoogled-vulcanium; do
   pb="$ROOT_DIR/aur/$pkg/PKGBUILD"
   sed -i -E \
     -e "s/^pkgver=.*/pkgver=$NEW_PKGVER/" \
@@ -95,5 +95,24 @@ for pkg in vulcanium ungoogled-vulcanium helcanium; do
   (cd "$ROOT_DIR/aur/$pkg" && makepkg --printsrcinfo > .SRCINFO)
   echo "Updated $pb"
 done
+
+# Keep arch/PKGBUILD and helper scripts in sync with vulcanium pkgver/sha256/crubit
+arch_pb="$ROOT_DIR/arch/PKGBUILD"
+sed -i -E \
+  -e "s/^pkgver=.*/pkgver=$NEW_PKGVER/" \
+  -e "s/^pkgrel=.*/pkgrel=1/" \
+  "$arch_pb"
+if [[ -n "$CRUBIT_REV" ]]; then
+  sed -i -E "s/^_crubit_rev=.*/_crubit_rev=$CRUBIT_REV/" "$arch_pb"
+fi
+awk -v cr_sha="$CHROMIUM_SHA" '
+  /^sha256sums=\(/ { sub(/[0-9a-f]{64}/, cr_sha) }
+  { print }
+' "$arch_pb" > "$arch_pb.tmp" && mv "$arch_pb.tmp" "$arch_pb"
+for helper in build.sh fetch-source.sh apply-patches.sh; do
+  sed -i -E "s/^(VERSION=\"\\$\{CHROMIUM_VERSION:-)[^}]*(\}\")/\1$NEW_PKGVER\2/" "$ROOT_DIR/scripts/$helper"
+done
+echo "Updated $arch_pb and scripts/{build,fetch-source,apply-patches}.sh"
+echo "Note: aur/helcanium/PKGBUILD skipped (update separately when Helium matches $NEW_PKGVER)."
 
 echo "Done. Review git diff before building."

@@ -1,6 +1,6 @@
 # Vulcanium Patch Architecture
 
-All `.patch` files are applied in the order listed in `patches/series` against Chromium `159.0.8154.58`.
+All `.patch` files are applied in the order listed in `patches/series` against Chromium `160.0.8195.44`.
 
 ## Patch Categories
 
