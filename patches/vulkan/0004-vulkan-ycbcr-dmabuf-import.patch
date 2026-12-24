@@ -54,7 +54,7 @@
  }
  
  bool VulkanImage::InitializeWithExternalMemoryAndModifiers(
-@@ -135,42 +139,80 @@
+@@ -135,42 +139,82 @@
 -  // Query all supported format modifiers.
 -  VkDrmFormatModifierPropertiesListEXT modifier_props_list = {
 -      .sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT,
@@ -109,14 +109,16 @@
 +
 +  const ExportListKey cache_key{physical_device, format, usage, flags};
 +  std::vector<VkDrmFormatModifierPropertiesEXT> props_vector;
++  bool cache_hit = false;
 +  {
 +    base::AutoLock lock(*export_cache_lock);
 +    auto it = export_cache->find(cache_key);
 +    if (it != export_cache->end()) {
 +      props_vector = it->second;
++      cache_hit = true;
 +    }
 +  }
-+  if (props_vector.empty()) {
++  if (!cache_hit) {
 +    // Query all supported format modifiers.
 +    VkDrmFormatModifierPropertiesListEXT modifier_props_list = {
 +        .sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT,

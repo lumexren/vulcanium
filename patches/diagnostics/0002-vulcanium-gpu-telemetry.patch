@@ -265,7 +265,7 @@
  
  #if BUILDFLAG(IS_WIN)
  #include "services/webnn/webnn_switches.h"
-@@ -295,9 +321,460 @@
+@@ -295,9 +321,470 @@
        /*auto_expire=*/false, /*should_animate=*/false);
  }
  
@@ -290,6 +290,16 @@
 +  if (notice_checked) {
 +    return;
 +  }
++#if !BUILDFLAG(IS_ANDROID)
++  auto* manager = infobars::BrowserInfoBarManager::From(g_browser_process);
++  tabs::TabInterface* tab =
++      tabs::TabInterface::MaybeGetFromContents(web_contents);
++  if (!manager || !tab) {
++    return;
++  }
++#else
++  return;
++#endif
 +  notice_checked = true;
 +
 +  const base::FilePath config_dir =
@@ -814,7 +824,7 @@
 +                          base::Unretained(this)));
 +#endif
  #if BUILDFLAG(IS_CHROMEOS)
-@@ -983,4 +995,60 @@
+@@ -983,4 +995,66 @@
  }
  #endif  // BUILDFLAG(IS_CHROMEOS)
  
@@ -833,6 +843,9 @@
 +
 +void AboutHandler::HandleGetVulcaniumTelemetryEnabled(
 +    const base::ListValue& args) {
++  if (args.size() < 1 || !args[0].is_string()) {
++    return;
++  }
 +  AllowJavascript();
 +  const std::string& callback_id = args[0].GetString();
 +  if (!base::FeatureList::IsEnabled(features::kVulcaniumTelemetry)) {
@@ -856,6 +869,9 @@
 +
 +void AboutHandler::HandleSetVulcaniumTelemetryEnabled(
 +    const base::ListValue& args) {
++  if (args.size() < 1 || !args[0].is_bool()) {
++    return;
++  }
 +  const bool enabled = args[0].GetBool();
 +  const base::FilePath config_dir = GetVulcaniumConfigDir();
 +  const base::FilePath disabled_path = config_dir.Append("telemetry_disabled");

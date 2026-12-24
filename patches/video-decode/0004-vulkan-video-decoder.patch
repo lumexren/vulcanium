@@ -191,7 +191,7 @@
 +#endif  // MEDIA_GPU_VULKAN_VULKAN_VIDEO_DECODER_H_
 --- /dev/null
 +++ b/media/gpu/vulkan/vulkan_video_decoder.cc
-@@ -0,0 +1,2890 @@
+@@ -0,0 +1,2896 @@
 +// Copyright 2026 The Vulcanium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -2917,9 +2917,15 @@
 +  const bool sw_is_p010 = (sw_frame->format == AV_PIX_FMT_P010);
 +  const VideoPixelFormat sw_pixel_format =
 +      sw_is_p010 ? PIXEL_FORMAT_P010LE : PIXEL_FORMAT_NV12;
++  const int sw_bpp = sw_is_p010 ? 2 : 1;
++  const int expected_y_row_bytes = coded_size.width() * sw_bpp;
++  const int expected_uv_row_bytes = ((coded_size.width() + 1) & ~1) * sw_bpp;
 +  scoped_refptr<VideoFrame> video_frame;
-+  if (sw_frame->data[0] && sw_frame->data[1] && sw_frame->linesize[0] > 0 &&
-+      sw_frame->linesize[1] > 0) {
++  if (sw_frame->data[0] && sw_frame->data[1] &&
++      sw_frame->width >= coded_size.width() &&
++      sw_frame->height >= coded_size.height() &&
++      sw_frame->linesize[0] >= expected_y_row_bytes &&
++      sw_frame->linesize[1] >= expected_uv_row_bytes) {
 +    const size_t y_stride = static_cast<size_t>(sw_frame->linesize[0]);
 +    const size_t uv_stride = static_cast<size_t>(sw_frame->linesize[1]);
 +    const size_t y_rows = static_cast<size_t>(coded_size.height());

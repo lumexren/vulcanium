@@ -273,7 +273,7 @@
 +#endif  // MEDIA_GPU_VULKAN_VULKAN_VIDEO_DEVICE_H_
 --- /dev/null
 +++ b/media/gpu/vulkan/vulkan_video_device.cc
-@@ -0,0 +1,1381 @@
+@@ -0,0 +1,1379 @@
 +// Copyright 2026 The Vulcanium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -1458,45 +1458,43 @@
 +}
 +
 +void VulkanVideoDevice::LogTelemetrySnapshot() {
-+  if (!VLOG_IS_ON(1)) {
-+    return;
++  if (VLOG_IS_ON(1)) {
++    int decoders = 0;
++    uint64_t reserved_bytes = 0;
++    {
++      base::AutoLock lock(admission_lock_);
++      decoders = active_decoders_;
++      reserved_bytes = total_estimated_vram_bytes_;
++    }
++    LogTelemetrySnapshotWithStats(decoders, reserved_bytes);
 +  }
-+  int decoders = 0;
-+  uint64_t reserved_bytes = 0;
-+  {
-+    base::AutoLock lock(admission_lock_);
-+    decoders = active_decoders_;
-+    reserved_bytes = total_estimated_vram_bytes_;
-+  }
-+  LogTelemetrySnapshotWithStats(decoders, reserved_bytes);
 +}
 +
 +void VulkanVideoDevice::LogTelemetrySnapshotWithStats(int decoders,
 +                                                      uint64_t reserved_bytes) {
-+  if (!VLOG_IS_ON(1)) {
-+    return;
++  if (VLOG_IS_ON(1)) {
++    const VulkanVramBudget budget = QueryVramBudget();
++    VLOG(1) << "VulkanVideoDevice telemetry: decoders=" << decoders
++            << " encoders=" << active_encoders_.load(std::memory_order_relaxed)
++            << " vram_reserved_mib=" << (reserved_bytes / (1024 * 1024))
++            << " vram_avail_mib=" << (budget.available_bytes / (1024 * 1024))
++            << " dec_dmabuf="
++            << decode_dmabuf_frames_.load(std::memory_order_relaxed)
++            << " dec_cpu="
++            << decode_cpu_frames_.load(std::memory_order_relaxed)
++            << " enc_1to1="
++            << encode_dmabuf_1to1_frames_.load(std::memory_order_relaxed)
++            << " enc_yuv_scale="
++            << encode_yuv_scale_frames_.load(std::memory_order_relaxed)
++            << " enc_rgb="
++            << encode_rgb_compute_frames_.load(std::memory_order_relaxed)
++            << " enc_cpu="
++            << encode_cpu_frames_.load(std::memory_order_relaxed)
++            << " pipeline_cache="
++            << (pipeline_cache_loaded_.load(std::memory_order_relaxed)
++                    ? "disk"
++                    : "memory");
 +  }
-+  const VulkanVramBudget budget = QueryVramBudget();
-+  VLOG(1) << "VulkanVideoDevice telemetry: decoders=" << decoders
-+          << " encoders=" << active_encoders_.load(std::memory_order_relaxed)
-+          << " vram_reserved_mib=" << (reserved_bytes / (1024 * 1024))
-+          << " vram_avail_mib=" << (budget.available_bytes / (1024 * 1024))
-+          << " dec_dmabuf="
-+          << decode_dmabuf_frames_.load(std::memory_order_relaxed)
-+          << " dec_cpu="
-+          << decode_cpu_frames_.load(std::memory_order_relaxed)
-+          << " enc_1to1="
-+          << encode_dmabuf_1to1_frames_.load(std::memory_order_relaxed)
-+          << " enc_yuv_scale="
-+          << encode_yuv_scale_frames_.load(std::memory_order_relaxed)
-+          << " enc_rgb="
-+          << encode_rgb_compute_frames_.load(std::memory_order_relaxed)
-+          << " enc_cpu="
-+          << encode_cpu_frames_.load(std::memory_order_relaxed)
-+          << " pipeline_cache="
-+          << (pipeline_cache_loaded_.load(std::memory_order_relaxed)
-+                  ? "disk"
-+                  : "memory");
 +}
 +
 +NO_SANITIZE("cfi") __attribute__((noinline))
