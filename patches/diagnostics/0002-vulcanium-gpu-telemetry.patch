@@ -265,7 +265,7 @@
  
  #if BUILDFLAG(IS_WIN)
  #include "services/webnn/webnn_switches.h"
-@@ -295,9 +321,470 @@
+@@ -295,9 +321,476 @@
        /*auto_expire=*/false, /*should_animate=*/false);
  }
  
@@ -479,7 +479,7 @@
 +  }
 +
 +  const std::string dedup_key = base::JoinString(
-+      {"v2c", app_version, variant, gpu_vendor, gpu_device, driver_version,
++      {"v3a", app_version, variant, gpu_vendor, gpu_device, driver_version,
 +       vulkan_api, backend},
 +      "|");
 +  const base::FilePath cache_dir = GetVulcaniumDir("XDG_CACHE_HOME", ".cache");
@@ -560,8 +560,11 @@
 +      base::ToLowerASCII(gpu_info.gl_renderer).find("swiftshader") !=
 +          std::string::npos;
 +
++  const std::string video_decoder_active =
++      software_fallback ? "software" : (!dec_codecs.empty() ? "vulkan" : "none");
++
 +  base::DictValue payload;
-+  payload.Set("schema_version", 2);
++  payload.Set("schema_version", 3);
 +  payload.Set("app_version", app_version);
 +  payload.Set("variant", variant);
 +  payload.Set("gpu_vendor", gpu_vendor);
@@ -584,6 +587,9 @@
 +              base::JoinString(
 +                  std::vector<std::string>(enc_codecs.begin(), enc_codecs.end()),
 +                  ","));
++  payload.Set("video_decoder_active", video_decoder_active);
++  payload.Set("decode_fallback_count", 0);
++  payload.Set("gpu_crash_count", 0);
 +
 +  const char* env_url = std::getenv("VULCANIUM_TELEMETRY_URL");
 +  const GURL endpoint(
@@ -650,7 +656,7 @@
 +            request->load_flags =
 +                net::LOAD_DO_NOT_SAVE_COOKIES | net::LOAD_DISABLE_CACHE;
 +            request->headers.SetHeader("X-Vulcanium-Client",
-+                                       "vulcanium-telemetry/2");
++                                       "vulcanium-telemetry/3");
 +
 +            constexpr net::NetworkTrafficAnnotationTag kTrafficAnnotation =
 +                net::DefineNetworkTrafficAnnotation("vulcanium_gpu_telemetry",
@@ -746,7 +752,7 @@
  #include "gpu/config/gpu_info.h"
  #include "gpu/config/gpu_lists_version.h"
  #include "gpu/config/gpu_preferences.h"
-@@ -799,6 +800,32 @@
+@@ -799,6 +800,33 @@
      workarounds.Append(workaround);
    feature_status.Set("workarounds", std::move(workarounds));
    gpu_info_val.Set("featureStatus", std::move(feature_status));
@@ -773,6 +779,7 @@
 +    venv.Set("driverVersion", active.driver_version);
 +    venv.Set("gpuVendor", base::StringPrintf("0x%04x", active.vendor_id));
 +    venv.Set("gpuDevice", base::StringPrintf("0x%04x", active.device_id));
++    venv.Set("gpuCrashCount", GpuProcessHost::GetGpuCrashCount());
 +    gpu_info_val.Set("vulcaniumEnv", std::move(venv));
 +  }
 +#endif
