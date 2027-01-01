@@ -1,15 +1,6 @@
 --- a/ui/ozone/platform/wayland/gpu/gbm_pixmap_wayland.cc
 +++ b/ui/ozone/platform/wayland/gpu/gbm_pixmap_wayland.cc
-@@ -8,7 +8,8 @@
- #include <drm_fourcc.h>
- #include <gbm.h>
- #include <xf86drmMode.h>
- 
-+#include <algorithm>
- #include <memory>
- 
- #include "base/containers/flat_set.h"
-@@ -86,7 +87,24 @@
+@@ -89,17 +89,30 @@
      // rendering, while wlroots would announce MOD_LINEAR and MOD_INVALID).
      // In such cases gbm_bo allocation may fail, where we should fallback to
      // creation without modifiers, and leave the choices to driver.
@@ -22,9 +13,18 @@
 +    if (!gbm_bo_ && !require_linear &&
 +        buffer_manager_->AllowsImplicitModifierForFormat(format)) {
 +      tried_implicit = true;
-+      gbm_bo_ = gbm_device->CreateBuffer(fourcc_format, size, gbm_flags);
+       gbm_bo_ = gbm_device->CreateBuffer(fourcc_format, size, gbm_flags);
+-      // The driver may report a modifier for the implicitly allocated buffer
+-      // (e.g. `DRM_FORMAT_MOD_LINEAR`) that the compositor did not advertise.
+-      // Such a buffer must be submitted with `DRM_FORMAT_MOD_INVALID`, which
+-      // the compositor advertised, or it may reject the buffer.
+-      if (gbm_bo_ &&
+-          !std::ranges::contains(buffer_manager_->GetModifiersForFormat(format),
+-                                 gbm_bo_->GetFormatModifier())) {
+-        use_implicit_modifier_for_wl_buffer_ = true;
+-      }
 +    }
-+    if (!gbm_bo_) {
++    if (!gbm_bo_ && !std::ranges::contains(modifiers, DRM_FORMAT_MOD_LINEAR)) {
 +      std::vector<uint64_t> linear_mod = {DRM_FORMAT_MOD_LINEAR};
 +      gbm_bo_ = gbm_device->CreateBufferWithModifiers(
 +          fourcc_format, size, gbm_flags, linear_mod);
@@ -32,10 +32,16 @@
 +    if (!gbm_bo_ && !tried_implicit) {
 +      // Final fallback to implicit modifier creation so Wayland + Vulkan
 +      // doesn't lose the swapchain and render a black screen.
-       gbm_bo_ = gbm_device->CreateBuffer(fourcc_format, size, gbm_flags);
++      gbm_bo_ = gbm_device->CreateBuffer(fourcc_format, size, gbm_flags);
++    }
++    if (gbm_bo_ &&
++        !std::ranges::contains(buffer_manager_->GetModifiersForFormat(format),
++                               gbm_bo_->GetFormatModifier())) {
++      use_implicit_modifier_for_wl_buffer_ = true;
      }
    }
-@@ -269,10 +284,28 @@
+ 
+@@ -281,10 +294,28 @@
    // The wl_buffer must be destroyed once this pixmap is destroyed.
    created_wl_buffer_ = true;
  

@@ -8,15 +8,15 @@
 # Contributor: Caleb Maclennan <caleb@alerque.com>
 
 pkgname=vulcanium
-pkgver=159.0.8154.58
+pkgver=160.0.8195.44
 pkgrel=1
 _launcher_ver=8
 _manual_clone=0
-_system_clang=1
+_system_clang=0
 # Check the CRUBIT_REVISION found in tools/rust/update_rust.py
 #_crubit_rev=20dc640430bd60ff2f7f8dbf69c311c5f807adde
 # The commit above cannot be built successfully, use the last known good commit for stable toolchain
-_crubit_rev=6cdbd6b427cbaf539e32c84d8df42a4830981304
+_crubit_rev=eb002c31665fa41c640479d29dc5655919900c72
 pkgdesc="Vulcanium: Chromium with native Wayland Vulkan rendering and Vulkan Video decoding/encoding"
 arch=('x86_64')
 url="https://www.chromium.org/Home"
@@ -111,7 +111,7 @@ source=(https://commondatastorage.googleapis.com/chromium-browser-official/chrom
         enable-widevine-arm64.patch
         use-oauth2-client-switches-as-default.patch
         glibc-2.42-baud-rate-fix.patch)
-sha256sums=('14785ef091598166f20dcd3b787f0e945929db56150010febecc5c7fdf5349c6'
+sha256sums=('db4cd0da9a1f281394ba4571ba3874601f50f731f6dc4ca712f20f994c9767a8'
             'SKIP'
             '213e50f48b67feb4441078d50b0fd431df34323be15be97c55302d3fdac4483a'
             '11a96ffa21448ec4c63dd5c8d6795a1998d8e5cd5a689d91aea4d2bdd13fb06e'
@@ -120,17 +120,21 @@ sha256sums=('14785ef091598166f20dcd3b787f0e945929db56150010febecc5c7fdf5349c6'
             '5f6ccb7b945c8a13c690493723bad816b36f2f25792d47e677b56f8200907e60'
             '890e5d98088ef1c7c075a551442f03385d1db266cad8a65576704a22720683f9'
             '3276453f2ce655b6286476f48d4df837be952d9447afa46583f79ec71f2288c3'
-            'ebf74154266d0b6d6cc957c413f845052c5fcfce7745befb8821595cdf3f7d49'
+            'df73c89de8f92814902006a8ea8e3150399357f6224bc14db7e1214699ac53bf'
             '2ab9fbe653829ce692f83ee780aad07e8c83a6686e51ab9459ad736cfa2850ee'
             'ded2abcb912ac4b6ad139e56384eea8f3b470cf57ecb0baa2c2d042df7575a23'
             '1aa9498c8056d4c40e0e5adb690b0712b263d9a29ac44953aba60af417f4199e'
-            '655a43eaff824ba27f359790c31c43abd9fc4234026b0d039b8f2633dcb057cb'
-            'a41079e62008c016c179643f085107a55b095c8e2d64867b701ff0047951b0b6'
+            '498992e4874d7ee0559f7faa9e8ae887749268745ff83b8b2ffb6181fa16201b'
+            '84b230dee231cea058bfc6acd416f38645ffb5e780d5646768a7b4febe95677d'
             'ec8e49b7114e2fa2d359155c9ef722ff1ba5fe2c518fa48e30863d71d3b82863'
             'd634d2ce1fc63da7ac41f432b1e84c59b7cceabf19d510848a7cff40c8025342'
             '5ee4bb69379ac0cea7946c9f8f4ca9e20e0a9e4ee2ee9121eb0ebbb94dd7e928'
             '9343afa1a4308a7cfb3317229f5aff7778688debcc03c4a74a85908aa1d0cc3a'
             '1c1898f263eaacbc069a8e1a3e732852350350d1dad4cb1a6bba430e3b796cd0')
+
+if [[ -n "${VULCANIUM_SHARED_SRC:-}" ]]; then
+  noextract+=("chromium-$pkgver-lite.tar.xz" "chromium-launcher-$_launcher_ver.tar.gz")
+fi
 
 if (( _manual_clone )); then
   source[0]=fetch-chromium-release
@@ -189,6 +193,27 @@ prepare() {
   if (( _manual_clone )); then
     ./fetch-chromium-release $pkgver
   fi
+  if [[ -n "${VULCANIUM_SHARED_SRC:-}" ]]; then
+    if [[ ! -d "$srcdir/chromium-$pkgver" ]]; then
+      if [[ -d "$VULCANIUM_SHARED_SRC/chromium-$pkgver" ]]; then
+        msg2 "Cloning shared Chromium $pkgver source (CoW reflink)"
+        cp -a --reflink=auto "$VULCANIUM_SHARED_SRC/chromium-$pkgver" "$srcdir/chromium-$pkgver"
+      else
+        msg2 "Extracting Chromium $pkgver source"
+        bsdtar -xf "$srcdir/chromium-$pkgver-lite.tar.xz" -C "$srcdir"
+      fi
+    fi
+    if [[ -d "$VULCANIUM_SHARED_SRC/chromium-launcher-$_launcher_ver" ]]; then
+      rm -rf "$srcdir/chromium-launcher-$_launcher_ver"
+      ln -sfn "$VULCANIUM_SHARED_SRC/chromium-launcher-$_launcher_ver" "$srcdir/chromium-launcher-$_launcher_ver"
+    elif [[ ! -d "$srcdir/chromium-launcher-$_launcher_ver" ]]; then
+      bsdtar -xf "$srcdir/chromium-launcher-$_launcher_ver.tar.gz" -C "$srcdir"
+    fi
+    if [[ -d "$VULCANIUM_SHARED_SRC/crubit" ]]; then
+      rm -rf "$srcdir/crubit"
+      ln -sfn "$VULCANIUM_SHARED_SRC/crubit" "$srcdir/crubit"
+    fi
+  fi
   cd chromium-$pkgver
 
   # Allow building against system libraries in official builds
@@ -213,7 +238,9 @@ prepare() {
   patch -Np1 -i ../chromium-138-nodejs-version-check.patch
 
   # Allow libclang_rt.builtins from compiler-rt >= 16 to be used
-  patch -Np1 -i ../compiler-rt-adjust-paths.patch
+  if (( _system_clang )); then
+    patch -Np1 -i ../compiler-rt-adjust-paths.patch
+  fi
 
   # Increase _FORTIFY_SOURCE level to match Arch's default flags
   patch -Np1 -i ../increase-fortify-level.patch
@@ -288,28 +315,38 @@ EOF
            third_party/dawn/tools/golang/linux-amd64/bin \
            third_party/rust-toolchain/crubit/lib/third_party/
 
-  ln -s /usr/bin/node third_party/node/linux/node-linux-x64/bin/
-  ln -s /usr/bin/java third_party/jdk/current/bin/
+  ln -sf /usr/bin/node third_party/node/linux/node-linux-x64/bin/
+  ln -sf /usr/bin/java third_party/jdk/current/bin/
   if (( !_manual_clone )); then
-    ln -s /usr/bin/rustc third_party/rust-toolchain/bin/
-    ln -s /usr/bin/go third_party/dawn/tools/golang/linux-amd64/bin/
-    ln -s "$srcdir/crubit" third_party/rust-toolchain/crubit/lib/third_party/crubit
+    ln -sf /usr/bin/rustc third_party/rust-toolchain/bin/
+    ln -sf /usr/bin/go third_party/dawn/tools/golang/linux-amd64/bin/
+    ln -sfn "$srcdir/crubit" third_party/rust-toolchain/crubit/lib/third_party/crubit
   fi
 
   # remove x86_64 binary and use our own
   rm -f third_party/gperf/cipd/bin/gperf
-  ln -s /usr/bin/gperf third_party/gperf/cipd/bin/
+  ln -sf /usr/bin/gperf third_party/gperf/cipd/bin/
 
   rm -rf third_party/devtools-frontend/src/node_modules/esbuild/
-  ln -s /usr/lib/node_modules/esbuild/ third_party/devtools-frontend/src/node_modules/esbuild
+  ln -sfn /usr/lib/node_modules/esbuild/ third_party/devtools-frontend/src/node_modules/esbuild
 
   if (( !_system_clang )); then
-    # Use prebuilt rust as system rust cannot be used due to the error:
-    #   error: the option `Z` is only accepted on the nightly compiler
-    ./tools/rust/update_rust.py
+    if [[ -n "${VULCANIUM_SHARED_SRC:-}" && -d "$VULCANIUM_SHARED_SRC/rust-toolchain-160" ]]; then
+      rm -rf third_party/rust-toolchain
+      cp -a --reflink=auto "$VULCANIUM_SHARED_SRC/rust-toolchain-160" third_party/rust-toolchain
+    else
+      ./tools/rust/update_rust.py
+    fi
 
-    # To link to rust libraries we need to compile with prebuilt clang
-    ./tools/clang/scripts/update.py
+    if [[ -n "${VULCANIUM_SHARED_SRC:-}" && -d "$VULCANIUM_SHARED_SRC/llvm-build-160" ]]; then
+      rm -rf third_party/llvm-build
+      cp -a --reflink=auto "$VULCANIUM_SHARED_SRC/llvm-build-160" third_party/llvm-build
+    else
+      ./tools/clang/scripts/update.py
+    fi
+
+    # System libclang 23 does not know Clang 24's -fno-module-local-hints
+    sed -i 's/flags = prefix + args.extra_flag + raw_flags + no_perfetto/raw_flags = [f for f in raw_flags if f != "-fno-module-local-hints"]\n  &/' v8/tools/metagen/metagen.py
   fi
 
   # Remove bundled libraries for which we will use the system copies; this
@@ -342,8 +379,10 @@ EOF
       --header gpu/webgpu/dawn_commit_hash.h
   fi
 
-  cd ../crubit
-  cargo fetch --locked --target host-tuple
+  if (( _system_clang )); then
+    cd "$srcdir/crubit"
+    cargo fetch --locked --target host-tuple
+  fi
 }
 
 build() {
@@ -394,17 +433,21 @@ build() {
     'moc_qt6_path="/usr/lib/qt6"'
     "google_api_key=\"$_google_api_key\""
     'use_clang_modules=false'
-    'rust_crubit_root="//third_party/rust-toolchain/crubit/"'
   )
 
   if [[ -n ${_system_libs[icu]+set} ]]; then
     _flags+=('icu_use_data_file=false')
   fi
 
+  local _site_packages=$(python -c "import site; print(site.getsitepackages()[0])")
+  _flags+=(
+    'v8_metagen_libclang_so="/usr/lib/libclang.so"'
+    "v8_metagen_libclang_bindings_dir=\"$_site_packages\""
+  )
+
   if (( _system_clang )); then
      local _clang_version=$(
        clang --version | grep -m1 version | sed 's/.* \([0-9]\+\).*/\1/')
-     local _site_packages=$(python -c "import site; print(site.getsitepackages()[0])")
 
     _flags+=(
       'clang_base_path="/usr"'
@@ -412,8 +455,6 @@ build() {
       "clang_version=\"$_clang_version\""
       'chrome_pgo_phase=2'
       'use_alloc_token=false'
-      'v8_metagen_libclang_so="/usr/lib/libclang.so"'
-      "v8_metagen_libclang_bindings_dir=\"$_site_packages\""
     )
 
     # Allow the use of nightly features with stable Rust compiler
@@ -421,11 +462,14 @@ build() {
     export RUSTC_BOOTSTRAP=1
 
     _flags+=(
+      'rust_crubit_root="//third_party/rust-toolchain/crubit/"'
       "rust_sysroot_absolute=\"$_rust_sysroot\""
       'rust_bindgen_root="/usr"'
       "rustc_version=\"$(rustc --version | awk '{ print $2 ;}')\""
       'added_rust_stdlib_libs=["addr2line","adler2","gimli","miniz_oxide"]'
     )
+  else
+    _flags+=('chrome_pgo_phase=0')
   fi
 
   # Facilitate deterministic builds (taken from build/config/compiler/BUILD.gn)
@@ -471,15 +515,17 @@ build() {
     CXXFLAGS="${CXXFLAGS/-march=*([^ ]) }"
   fi
 
-  (
-    cd ../crubit
-    _rustc_libs="$_rust_sysroot/lib/rustlib/$(rustc --print host-tuple)/lib"
-    export CARGO_TARGET_DIR=target
-    export RUSTC_BOOTSTRAP=1
-    export RUSTFLAGS+=" -Clink-args=-Wl,-z,origin -Clink-args=-Wl,-rpath,$_rustc_libs"
-    cargo build --frozen --release -p cc_bindings_from_rs --bin cc_bindings_from_rs
-    install -Dm755 -t ../chromium-$pkgver/third_party/rust-toolchain/crubit/bin/ target/release/cc_bindings_from_rs
-  )
+  if (( _system_clang )); then
+    (
+      cd "$srcdir/crubit"
+      _rustc_libs="$_rust_sysroot/lib/rustlib/$(rustc --print host-tuple)/lib"
+      export CARGO_TARGET_DIR=target
+      export RUSTC_BOOTSTRAP=1
+      export RUSTFLAGS+=" -Clink-args=-Wl,-z,origin -Clink-args=-Wl,-rpath,$_rustc_libs"
+      cargo build --frozen --release -p cc_bindings_from_rs --bin cc_bindings_from_rs
+      install -Dm755 -t "$srcdir/chromium-$pkgver/third_party/rust-toolchain/crubit/bin/" target/release/cc_bindings_from_rs
+    )
+  fi
   gn gen out/Release --args="${_flags[*]}"
   ninja -j6 -C out/Release chrome chrome_sandbox chromedriver.unstripped
 }

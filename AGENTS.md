@@ -34,8 +34,8 @@ Vulcanium maintains three Arch Linux Chromium-based browser packages with native
 ## Build & Machine Constraints
 
 - **Sequential builds only**: On 15 GiB RAM hosts, run **one** Chromium `ninja` build at a time (`ninja -j6` in PKGBUILDs). Never run two Chromium compiles in parallel.
-- **Shared source cache**: Always pass `SRCDEST=/home/eren/Projects/vulcanium/src` to `makepkg` to avoid re-downloading multi-gigabyte tarballs.
-- **Mainline build directory**: Use the single permanent `build/{vulcanium,ungoogled-vulcanium,helcanium}` layout (with `build/patches` and `build/config` symlinks) instead of creating per-version `build-x` directories.
+- **Shared source cache**: Always pass `SRCDEST=/home/eren/Projects/vulcanium/src` to `makepkg` to avoid re-downloading multi-gigabyte tarballs. All three variants (`vulcanium`, `ungoogled-vulcanium`, `helcanium`) share the single official `chromium-<VER>-lite.tar.xz` tarball.
+- **Mainline build directory & shared CoW base**: Use the single permanent `build/{shared,vulcanium,ungoogled-vulcanium,helcanium}` layout (with `build/patches` and `build/config` symlinks) instead of creating per-version `build-x` directories. `./scripts/vulcanium-ctl.sh prepare` extracts Chromium once into `build/shared/chromium-<VER>/` and clones it into each variant via `cp -a --reflink=auto` (0 extra disk bytes for unchanged files on CoW filesystems like Btrfs/XFS, graceful copy fallback on ext4), while symlinking shared `crubit`, `chromium-launcher`, `helium-dl-cache`, and the local repo (`VULCANIUM_LOCAL_REPO`).
 - **Portable `.pkg.tar.zst` packages**:
   - Set `VULCANIUM_PORTABLE=1` for distributable/AUR `-bin` builds (replaces `-march=native` with `-march=x86-64 -mtune=generic`).
   - `/etc/makepkg.conf` may default to `.pkg.tar`; always pass `--config /tmp/makepkg-release.conf` with `PKGEXT='.pkg.tar.zst'` and `COMPRESSZST=(zstd -c -T0 -15 -)`.
