@@ -191,7 +191,7 @@
 +#endif  // MEDIA_GPU_VULKAN_VULKAN_VIDEO_DECODER_H_
 --- /dev/null
 +++ b/media/gpu/vulkan/vulkan_video_decoder.cc
-@@ -0,0 +1,2896 @@
+@@ -0,0 +1,2898 @@
 +// Copyright 2026 The Vulcanium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -1615,6 +1615,7 @@
 +  base::UnguessableToken token = base::UnguessableToken::Create();
 +  vf->metadata().tracking_token = token;
 +  vf->metadata().power_efficient = true;
++  vf->metadata().allow_overlay = true;
 +  vf->set_color_space(color_space);
 +  vf->set_hdr_metadata(hdr_metadata);
 +
@@ -2645,6 +2646,7 @@
 +    wrapped->set_color_space(color_space);
 +    wrapped->set_hdr_metadata(hdr_metadata);
 +    wrapped->metadata().power_efficient = true;
++    wrapped->metadata().allow_overlay = true;
 +    chosen->sync_state->ResetForReuse();
 +    chosen->in_use = true;
 +    base::OnceClosure release_cb = base::BindPostTaskToCurrentDefault(
