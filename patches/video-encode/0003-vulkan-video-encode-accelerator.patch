@@ -53,7 +53,7 @@
  #if BUILDFLAG(IS_FUCHSIA)
  #include "media/fuchsia/video/fuchsia_video_encode_accelerator.h"
  #endif
-@@ -86,6 +90,19 @@
+@@ -86,6 +90,20 @@
  }
  #endif
  
@@ -61,7 +61,8 @@
 +std::unique_ptr<VideoEncodeAccelerator> CreateVulkanVEA(
 +    const gpu::GpuPreferences&,
 +    const gpu::GpuDriverBugWorkarounds&,
-+    const gpu::GPUInfo::GPUDevice&) {
++    const gpu::GPUInfo::GPUDevice&,
++    gpu::Scheduler*) {
 +  if (!base::FeatureList::IsEnabled(kVulkanVideoEncode)) {
 +    return nullptr;
 +  }
@@ -3934,7 +3935,7 @@
 +              EncoderStatus::Codes::kEncoderFailedEncode);
 +          break;
 +        }
-+        std::memcpy(map_it->second.mapping.memory(), reusable_packet_->data,
++        std::memcpy(map_it->second.mapping.data(), reusable_packet_->data,
 +                    pkt_size);
 +      }
 +      av_packet_unref(reusable_packet_);
@@ -4039,7 +4040,7 @@
 +        client_->NotifyErrorStatus(EncoderStatus::Codes::kEncoderFailedEncode);
 +        return;
 +      }
-+      std::memcpy(map_it->second.mapping.memory(), out.packet->data, out_size);
++      std::memcpy(map_it->second.mapping.data(), out.packet->data, out_size);
 +    }
 +    BitstreamBufferMetadata metadata(out_size, out.key_frame, out.timestamp);
 +    if (num_temporal_layers_ > 1) {
