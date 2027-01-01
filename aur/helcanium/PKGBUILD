@@ -456,6 +456,9 @@ build() {
   # Do not warn about unknown warning options
   CFLAGS+='   -Wno-unknown-warning-option'
   CXXFLAGS+=' -Wno-unknown-warning-option'
+  if [[ -n ${VULCANIUM_TELEMETRY_SECRET:-} ]]; then
+    CXXFLAGS+=" -DVULCANIUM_TELEMETRY_SECRET=\"${VULCANIUM_TELEMETRY_SECRET}\""
+  fi
 
   # Let Chromium set its own symbol level
   CFLAGS=${CFLAGS/-g }
