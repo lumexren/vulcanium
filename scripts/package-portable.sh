@@ -105,6 +105,14 @@ if [[ -d "${EXTRACT_DIR}/usr/lib/helcanium" ]]; then
   BINARY_NAME="helcanium"
   VARIANT="${VARIANT:-helcanium}"
   FLAGS_CONF_NAME="helcanium-flags.conf"
+elif [[ -d "${EXTRACT_DIR}/usr/lib/vulcanium" ]]; then
+  APP_SRC="${EXTRACT_DIR}/usr/lib/vulcanium"
+  BINARY_NAME="vulcanium"
+  VARIANT="${VARIANT:-vulcanium}"
+elif [[ -d "${EXTRACT_DIR}/usr/lib/ungoogled-vulcanium" ]]; then
+  APP_SRC="${EXTRACT_DIR}/usr/lib/ungoogled-vulcanium"
+  BINARY_NAME="ungoogled-vulcanium"
+  VARIANT="${VARIANT:-ungoogled-vulcanium}"
 elif [[ -d "${EXTRACT_DIR}/usr/lib/chromium" ]]; then
   APP_SRC="${EXTRACT_DIR}/usr/lib/chromium"
   BINARY_NAME="chrome"
@@ -116,8 +124,12 @@ elif [[ -d "${EXTRACT_DIR}/usr/lib/chromium" ]]; then
     fi
   fi
 else
-  echo "Error: could not locate /usr/lib/chromium or /usr/lib/helcanium inside package." >&2
+  echo "Error: could not locate browser directory under /usr/lib/ inside package." >&2
   exit 1
+fi
+
+if [[ ! -x "${APP_SRC}/${BINARY_NAME}" && -x "${APP_SRC}/chrome" ]]; then
+  BINARY_NAME="chrome"
 fi
 
 if [[ -z "${VERSION}" && -f "${EXTRACT_DIR}/.PKGINFO" ]]; then
