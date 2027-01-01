@@ -939,7 +939,25 @@
  #if !BUILDFLAG(IS_ANDROID)
 --- a/chrome/browser/ui/startup/BUILD.gn
 +++ b/chrome/browser/ui/startup/BUILD.gn
-@@ -177,6 +177,7 @@
+@@ -15,6 +15,7 @@
+   # Allow browser tests that startup with --gcpw-signin flag.
+   # Defaults to !is_chrome_branded, but can be overridden via gn args.
+   can_test_gcpw_signin_startup = !is_chrome_branded
++  vulcanium_telemetry_secret = ""
+ }
+ 
+ buildflag_header("buildflags") {
+@@ -132,6 +133,9 @@
+     "bad_flags_prompt.cc",
+     "url_util.cc",
+   ]
++  if (vulcanium_telemetry_secret != "") {
++    defines = [ "VULCANIUM_TELEMETRY_SECRET=\"$vulcanium_telemetry_secret\"" ]
++  }
+   deps = [
+     ":startup",
+     "//base",
+@@ -178,6 +182,7 @@
      "//components/vector_icons",
      "//content/public/browser",
      "//content/public/common",
