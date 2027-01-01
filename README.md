@@ -51,7 +51,7 @@ paru -S vulcanium-bin   # or ungoogled-vulcanium-bin / helcanium-bin
 
 Vulcanium sends a small hardware report once per browser or driver update (GPU vendor/device, driver version, Vulkan/codec capabilities, distro, and Wayland compositor) to help track Linux compatibility. A random local install ID (`~/.config/vulcanium/telemetry_id`, resettable by deleting the file) is used only to avoid duplicate rows; no IP addresses, user accounts, URLs, hardware serials, or cookies are collected or stored.
 
-You can inspect the exact JSON payload at `chrome://gpu`, or disable it anytime via `chrome://flags/#vulcanium-telemetry` or `--disable-features=VulcaniumTelemetry`. Aggregated results are available on the [Hardware Compatibility](https://vulcanium.lumexren.workers.dev) dashboard, and the receiver source is in [vulcanium-telemetry](https://github.com/lumexren/vulcanium-telemetry).
+You can inspect the exact JSON payload at `chrome://gpu`, or disable it anytime via the `Vulcanium Telemetry` switch in `chrome://settings/help`, `chrome://flags/#vulcanium-telemetry`, or `--disable-features=VulcaniumTelemetry`. Aggregated results are available on the [Hardware Compatibility](https://vulcanium.lumexren.workers.dev) dashboard, and the receiver source is in [vulcanium-telemetry](https://github.com/lumexren/vulcanium-telemetry).
 
 ## Build
 
