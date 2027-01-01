@@ -604,7 +604,7 @@
    workaroundsForHardwareGpu: ['Driver Bug Workarounds for Hardware GPU', 'ul'],
    problemsForHardwareGpu: ['Problems Detected for Hardware GPU', 'ul'],
    logMessages: ['Log Messages', 'ul'],
-@@ -332,6 +333,11 @@
+@@ -332,7 +333,12 @@
  export class InfoViewElement extends CustomElement {
    browserBridge?: BrowserBridge;
    sections?: Sections;
@@ -668,7 +668,7 @@
 -            sections.problems, sections.workarounds);
 +            sections.problems, sections.workarounds, dashboardArg);
 +        this.lastVulcaniumReportMd_ = this.buildVulcaniumReportMd_(
-+            gpuInfo, dashboardArg);
++            gpuInfo as unknown as Record<string, unknown>, dashboardArg);
        } else {
          sections.featureStatus.list.textContent = '';
          sections.problems.list.hidden = true;
@@ -829,21 +829,23 @@
      // problems list
      this.updateSectionList_(
          problems, featureInfo.problems,
-@@ -886,6 +1003,52 @@
+@@ -886,6 +1003,55 @@
        dawnInfoList.appendChild(infoEl);
      }
    }
 +
 +  private buildVulcaniumReportMd_(
-+      gpuInfo: GpuInfo, vulkanDashboard?: VulkanDashboardData|null): string {
-+    const env = ((gpuInfo as unknown as Record<string, unknown>)['vulcaniumEnv'] ||
-+                 {}) as Record<string, unknown>;
++      gpuInfo: Record<string, unknown>,
++      vulkanDashboard?: VulkanDashboardData|null): string {
++    const env = (gpuInfo['vulcaniumEnv'] || {}) as Record<string, unknown>;
 +    const findBasic = (desc: string): string => {
-+      const row = (gpuInfo.basicInfo || []).find(
++      const rows = (gpuInfo['basicInfo'] || []) as Array<Record<string, unknown>>;
++      const row = rows.find(
 +          (r) => String(r['description'] || '').toLowerCase() === desc);
 +      return row ? String(row['value'] || '') : '';
 +    };
-+    const fs = gpuInfo.featureStatus?.featureStatus || {};
++    const fsObj = (gpuInfo['featureStatus'] || {}) as Record<string, unknown>;
++    const fs = (fsObj['featureStatus'] || {}) as Record<string, unknown>;
 +    const backend = String(fs['skia_graphite'] || '').startsWith('enabled') ?
 +        'SkiaGraphite' :
 +        String(fs['vulkan'] || '').startsWith('enabled') ? 'GaneshVulkan' :
