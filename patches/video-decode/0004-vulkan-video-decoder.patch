@@ -3088,3 +3088,86 @@
 +}
 +
 +}  // namespace media
+--- a/media/mojo/services/gpu_mojo_media_client_linux.cc
++++ b/media/mojo/services/gpu_mojo_media_client_linux.cc
+@@ -19,6 +19,9 @@
+ #include "media/gpu/chromeos/platform_video_frame_pool.h"
+ #include "media/gpu/chromeos/simple_video_frame_converter.h"
+ #include "media/gpu/chromeos/video_decoder_pipeline.h"
++#if BUILDFLAG(ENABLE_VULKAN)
++#include "media/gpu/vulkan/vulkan_video_decoder.h"
++#endif
+ 
+ namespace media {
+ 
+@@ -164,9 +167,33 @@
+       : GpuMojoMediaClient(traits) {}
+   ~GpuMojoMediaClientLinux() final = default;
+ 
++ private:
++  bool ShouldUseVulkanVideoDecode() const {
++#if BUILDFLAG(ENABLE_VULKAN)
++    if (!base::FeatureList::IsEnabled(kVulkanVideoDecode)) {
++      return false;
++    }
++    static const bool has_vulkan_decode =
++        !VulkanVideoDecoder::GetSupportedConfigs().empty();
++    return has_vulkan_decode;
++#else
++    return false;
++#endif
++  }
++
+  protected:
+   std::unique_ptr<VideoDecoder> CreatePlatformVideoDecoder(
+       VideoDecoderTraits& traits) final {
++#if BUILDFLAG(ENABLE_VULKAN)
++    if (ShouldUseVulkanVideoDecode()) {
++      return std::make_unique<VulkanVideoDecoder>(
++          traits.media_log->Clone(),
++          MailboxVideoFrameConverter::Create(
++              gpu_task_runner_, traits.get_command_buffer_stub_cb),
++          gpu_task_runner_, traits.get_command_buffer_stub_cb);
++    }
++#endif
++
+     const auto decoder_type =
+         GetActualPlatformDecoderImplementation(gpu_preferences_, gpu_info_);
+     // The browser process guarantees this CHECK.
+@@ -204,6 +231,12 @@
+       mojo::PendingRemote<mojom::VideoDecoder> oop_video_decoder,
+       base::OnceCallback<void(mojo::PendingRemote<mojom::VideoDecoder>)> cb)
+       final {
++#if BUILDFLAG(ENABLE_VULKAN)
++    if (ShouldUseVulkanVideoDecode()) {
++      std::move(cb).Run(std::move(oop_video_decoder));
++      return;
++    }
++#endif
+     switch (
+         GetActualPlatformDecoderImplementation(gpu_preferences_, gpu_info_)) {
+       case VideoDecoderType::kOutOfProcess:
+@@ -219,6 +252,11 @@
+ 
+   std::optional<SupportedVideoDecoderConfigs>
+   GetPlatformSupportedVideoDecoderConfigs() final {
++#if BUILDFLAG(ENABLE_VULKAN)
++    if (ShouldUseVulkanVideoDecode()) {
++      return VulkanVideoDecoder::GetSupportedConfigs();
++    }
++#endif
+     VideoDecoderType decoder_implementation =
+         GetActualPlatformDecoderImplementation(gpu_preferences_, gpu_info_);
+     base::UmaHistogramEnumeration("Media.VaapiLinux.SupportedVideoDecoder",
+@@ -235,6 +273,11 @@
+   }
+ 
+   VideoDecoderType GetPlatformDecoderImplementationType() final {
++#if BUILDFLAG(ENABLE_VULKAN)
++    if (ShouldUseVulkanVideoDecode()) {
++      return VideoDecoderType::kVulkan;
++    }
++#endif
+     // Determine the preferred decoder based purely on compile-time and run-time
+     // flags. This is not intended to determine whether the selected decoder can
+     // be successfully initialized or used to decode.
