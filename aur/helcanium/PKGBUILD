@@ -252,25 +252,6 @@ EOF
   rm -rf third_party/devtools-frontend/src/node_modules/esbuild/
   ln -s /usr/lib/node_modules/esbuild/ third_party/devtools-frontend/src/node_modules/esbuild
 
-  if (( !_system_clang )); then
-    if [[ -n "${VULCANIUM_SHARED_SRC:-}" && -d "$VULCANIUM_SHARED_SRC/rust-toolchain-160" ]]; then
-      rm -rf third_party/rust-toolchain
-      cp -a --reflink=auto "$VULCANIUM_SHARED_SRC/rust-toolchain-160" third_party/rust-toolchain
-    else
-      ./tools/rust/update_rust.py
-    fi
-
-    if [[ -n "${VULCANIUM_SHARED_SRC:-}" && -d "$VULCANIUM_SHARED_SRC/llvm-build-160" ]]; then
-      rm -rf third_party/llvm-build
-      cp -a --reflink=auto "$VULCANIUM_SHARED_SRC/llvm-build-160" third_party/llvm-build
-    else
-      ./tools/clang/scripts/update.py
-    fi
-
-    # System libclang 23 does not know Clang 24's -fno-module-local-hints
-    sed -i 's/flags = prefix + args.extra_flag + raw_flags + no_perfetto/raw_flags = [f for f in raw_flags if f != "-fno-module-local-hints"]\n  &/' v8/tools/metagen/metagen.py
-  fi
-
   # Ungoogled Chromium changes
   _helium_linux="$srcdir/helium-linux"
   _helium_core="$srcdir/helium"
@@ -314,6 +295,8 @@ EOF
            third_party/dawn/tools/golang/linux-amd64/bin \
            third_party/rust-toolchain/crubit/lib/third_party/ \
 
+  mkdir -p buildtools/linux64-format
+  ln -sf /usr/bin/clang-format buildtools/linux64-format/clang-format
   ln -sf /usr/bin/node third_party/node/linux/node-linux-x64/bin/
   ln -sf /usr/bin/java third_party/jdk/current/bin/
   ln -sf /usr/bin/gperf third_party/gperf/cipd/bin/
@@ -321,6 +304,24 @@ EOF
   if (( _system_clang )); then
     ln -sf /usr/bin/rustc third_party/rust-toolchain/bin/
     ln -sfn "$srcdir/crubit" third_party/rust-toolchain/crubit/lib/third_party/crubit
+  else
+    # Copy prebuilt toolchains after prune_binaries.py so they are not removed
+    if [[ -n "${VULCANIUM_SHARED_SRC:-}" && -d "$VULCANIUM_SHARED_SRC/rust-toolchain-160" ]]; then
+      rm -rf third_party/rust-toolchain
+      cp -a --reflink=auto "$VULCANIUM_SHARED_SRC/rust-toolchain-160" third_party/rust-toolchain
+    else
+      ./tools/rust/update_rust.py
+    fi
+
+    if [[ -n "${VULCANIUM_SHARED_SRC:-}" && -d "$VULCANIUM_SHARED_SRC/llvm-build-160" ]]; then
+      rm -rf third_party/llvm-build
+      cp -a --reflink=auto "$VULCANIUM_SHARED_SRC/llvm-build-160" third_party/llvm-build
+    else
+      ./tools/clang/scripts/update.py
+    fi
+
+    # System libclang 23 does not know Clang 24's -fno-module-local-hints
+    sed -i 's/flags = prefix + args.extra_flag + raw_flags + no_perfetto/raw_flags = [f for f in raw_flags if f != "-fno-module-local-hints"]\n  &/' v8/tools/metagen/metagen.py
   fi
 
   # Remove bundled libraries for which we will use the system copies; this
