@@ -283,7 +283,7 @@
  #if BUILDFLAG(IS_WIN)
      // These flags allow loading libraries from specified paths, which may
      // compromise process integrity and security.
-@@ -309,9 +336,891 @@
+@@ -309,9 +336,941 @@
        /*auto_expire=*/false, /*should_animate=*/false);
  }
  
@@ -400,6 +400,39 @@
 +    return "AV1";
 +  }
 +  return "";
++}
++
++int ReadVulcaniumCrashStateCount() {
++  const base::FilePath cache_root =
++      GetVulcaniumDir("XDG_CACHE_HOME", ".cache").DirName();
++  int max_count = 0;
++  for (const char* name : {"vulcanium", "helcanium"}) {
++    std::string raw;
++    if (base::ReadFileToStringWithMaxSize(
++            cache_root.Append(name).Append("crash-state"), &raw, 32)) {
++      base::TrimWhitespaceASCII(raw, base::TRIM_ALL, &raw);
++      int val = 0;
++      if (base::StringToInt(raw, &val) && val > max_count) {
++        max_count = val;
++      }
++    }
++  }
++  return max_count;
++}
++
++std::string FormatRateLimitMessage(const net::HttpResponseHeaders* headers) {
++  if (headers) {
++    if (auto retry = headers->GetNormalizedHeader("Retry-After");
++        retry.has_value()) {
++      int secs = 0;
++      std::string trimmed;
++      base::TrimWhitespaceASCII(*retry, base::TRIM_ALL, &trimmed);
++      if (base::StringToInt(trimmed, &secs) && secs > 0) {
++        return base::StringPrintf("Rate limited — retry in %ds.", secs);
++      }
++    }
++  }
++  return "Rate limited — please wait a minute and try again.";
 +}
 +
 +std::string GetOrCreateVulcaniumClientId() {
@@ -820,16 +853,18 @@
 +             std::optional<std::string> ch_body) {
 +            if (!ch_body.has_value()) {
 +              int code = 0;
++              const net::HttpResponseHeaders* hdrs = nullptr;
 +              if (owned_ch && owned_ch->ResponseInfo() &&
 +                  owned_ch->ResponseInfo()->headers) {
-+                code = owned_ch->ResponseInfo()->headers->response_code();
++                hdrs = owned_ch->ResponseInfo()->headers.get();
++                code = hdrs->response_code();
 +              }
 +              VLOG(1) << "VulcaniumTelemetry: challenge failed (HTTP " << code
 +                      << ")";
 +              if (cb_step2) {
 +                std::string msg =
 +                    code == 429
-+                        ? "Rate limited — please wait a minute and try again."
++                        ? FormatRateLimitMessage(hdrs)
 +                        : (code > 0
 +                               ? base::StringPrintf(
 +                                     "Challenge failed (HTTP %d).", code)
@@ -951,11 +986,13 @@
 +                                 std::optional<std::string> response_body) {
 +                                const bool ok = response_body.has_value();
 +                                int code = 0;
++                                const net::HttpResponseHeaders* hdrs = nullptr;
 +                                if (!ok && owned_loader &&
 +                                    owned_loader->ResponseInfo() &&
 +                                    owned_loader->ResponseInfo()->headers) {
-+                                  code = owned_loader->ResponseInfo()
-+                                             ->headers->response_code();
++                                  hdrs = owned_loader->ResponseInfo()
++                                             ->headers.get();
++                                  code = hdrs->response_code();
 +                                }
 +                                if (ok) {
 +                                  base::ThreadPool::PostTask(
@@ -981,7 +1018,7 @@
 +                                  if (ok) {
 +                                    msg = "Telemetry sent successfully.";
 +                                  } else if (code == 429) {
-+                                    msg = "Rate limited — please wait a minute and try again.";
++                                    msg = FormatRateLimitMessage(hdrs);
 +                                  } else if (code > 0) {
 +                                    msg = base::StringPrintf(
 +                                        "Upload failed (HTTP %d).", code);
@@ -1056,6 +1093,7 @@
 +            }
 +            const auto& env = features::GetVulcaniumLinuxEnv();
 +            payload_arg.Set("client_id", GetOrCreateVulcaniumClientId());
++            payload_arg.Set("gpu_crash_count", ReadVulcaniumCrashStateCount());
 +            payload_arg.Set("distro", env.distro);
 +            payload_arg.Set("kernel", env.kernel);
 +            payload_arg.Set("session_type", env.session_type);
@@ -1108,6 +1146,7 @@
 +          [](base::DictValue payload_arg, uint32_t vendor_id_arg) {
 +            const auto& env = features::GetVulcaniumLinuxEnv();
 +            payload_arg.Set("client_id", GetOrCreateVulcaniumClientId());
++            payload_arg.Set("gpu_crash_count", ReadVulcaniumCrashStateCount());
 +            payload_arg.Set("distro", env.distro);
 +            payload_arg.Set("kernel", env.kernel);
 +            payload_arg.Set("session_type", env.session_type);
@@ -1139,6 +1178,7 @@
 +             uint32_t vendor_id_arg) -> std::optional<std::string> {
 +            const auto& env = features::GetVulcaniumLinuxEnv();
 +            payload_arg.Set("client_id", GetOrCreateVulcaniumClientId());
++            payload_arg.Set("gpu_crash_count", ReadVulcaniumCrashStateCount());
 +            payload_arg.Set("distro", env.distro);
 +            payload_arg.Set("kernel", env.kernel);
 +            payload_arg.Set("session_type", env.session_type);
@@ -1165,6 +1205,16 @@
 +          base_data->endpoint, base_data->cache_dir, base_data->last_sent_path,
 +          base_data->dedup_key, std::move(callback)));
 +}
++
++void ResetVulcaniumClientId(base::OnceClosure callback) {
++  const base::FilePath id_path =
++      GetVulcaniumDir("XDG_CONFIG_HOME", ".config").Append("telemetry_id");
++  base::ThreadPool::PostTaskAndReply(
++      FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
++      base::BindOnce([](base::FilePath path) { base::DeleteFile(path); },
++                     id_path),
++      std::move(callback));
++}
 +#endif  // BUILDFLAG(IS_LINUX)
 +
  void ShowBadFlagsPrompt(content::WebContents* web_contents) {
@@ -1177,20 +1227,21 @@
  #if !BUILDFLAG(IS_ANDROID)
 --- a/chrome/browser/ui/startup/bad_flags_prompt.h
 +++ b/chrome/browser/ui/startup/bad_flags_prompt.h
-@@ -5,8 +5,12 @@
+@@ -5,8 +5,13 @@
  #ifndef CHROME_BROWSER_UI_STARTUP_BAD_FLAGS_PROMPT_H_
  #define CHROME_BROWSER_UI_STARTUP_BAD_FLAGS_PROMPT_H_
  
 +#include <string>
  #include <string_view>
  
++#include "base/functional/callback.h"
 +#include "base/functional/callback_forward.h"
 +#include "build/build_config.h"
 +
  namespace content {
  class WebContents;
  }
-@@ -26,4 +30,15 @@
+@@ -26,4 +31,19 @@
  // Shows a warning dialog if the originally specified user data dir was invalid.
  void MaybeShowInvalidUserDataDirWarningDialog();
  
@@ -1203,6 +1254,10 @@
 +// telemetry_disabled flag file) and invokes |callback(ok, status_message)|.
 +void SendVulcaniumTelemetryManual(
 +    base::OnceCallback<void(bool, std::string)> callback);
++
++// Deletes the persisted anonymous telemetry client_id so a fresh ID is
++// generated on next preview/send.
++void ResetVulcaniumClientId(base::OnceClosure callback);
 +#endif
 +
  #endif  // CHROME_BROWSER_UI_STARTUP_BAD_FLAGS_PROMPT_H_
@@ -1286,13 +1341,14 @@
      "//chrome/browser/ui/sync",
 --- a/chrome/browser/ui/webui/settings/about_handler.h
 +++ b/chrome/browser/ui/webui/settings/about_handler.h
-@@ -78,4 +78,17 @@
+@@ -78,4 +78,20 @@
    // Opens the help page. |args| must be empty.
    void HandleOpenHelpPage(const base::ListValue& args);
  
 +#if BUILDFLAG(IS_LINUX)
 +  void HandleGetVulcaniumTelemetryEnabled(const base::ListValue& args);
-+  void OnGotVulcaniumTelemetryEnabled(std::string callback_id, bool enabled);
++  void OnGotVulcaniumTelemetryEnabled(std::string callback_id,
++                                      base::DictValue state);
 +  void HandleSetVulcaniumTelemetryEnabled(const base::ListValue& args);
 +  void HandleGetVulcaniumTelemetryPreview(const base::ListValue& args);
 +  void OnGotVulcaniumTelemetryPreview(std::string callback_id,
@@ -1301,6 +1357,8 @@
 +  void OnSentVulcaniumTelemetryManual(std::string callback_id,
 +                                      bool ok,
 +                                      std::string message);
++  void HandleResetVulcaniumClientId(const base::ListValue& args);
++  void OnResetVulcaniumClientId(std::string callback_id);
 +#endif
 +
  #if BUILDFLAG(IS_CHROMEOS)
@@ -1313,10 +1371,11 @@
  #include <limits>
  #include <string>
  #include <string_view>
-@@ -47,6 +48,10 @@
+@@ -47,6 +48,11 @@
  #include "content/public/browser/web_contents.h"
  #include "content/public/browser/web_ui.h"
  #include "content/public/browser/web_ui_data_source.h"
++#include "base/strings/stringprintf.h"
 +#include "gpu/config/gpu_finch_features.h"
 +#if BUILDFLAG(IS_LINUX)
 +#include "chrome/browser/ui/startup/bad_flags_prompt.h"
@@ -1324,7 +1383,7 @@
  #include "ui/base/l10n/l10n_util.h"
  #include "v8/include/v8-version-string.h"
  
-@@ -314,4 +319,22 @@
+@@ -314,4 +320,26 @@
    web_ui()->RegisterMessageCallback(
        "openHelpPage", base::BindRepeating(&AboutHandler::HandleOpenHelpPage,
                                            base::Unretained(this)));
@@ -1345,9 +1404,13 @@
 +      "sendVulcaniumTelemetryNow",
 +      base::BindRepeating(&AboutHandler::HandleSendVulcaniumTelemetryNow,
 +                          base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "resetVulcaniumClientId",
++      base::BindRepeating(&AboutHandler::HandleResetVulcaniumClientId,
++                          base::Unretained(this)));
 +#endif
  #if BUILDFLAG(IS_CHROMEOS)
-@@ -983,4 +1006,112 @@
+@@ -983,4 +1011,153 @@
  }
  #endif  // BUILDFLAG(IS_CHROMEOS)
  
@@ -1359,6 +1422,15 @@
 +  }
 +  if (const char* home = std::getenv("HOME"); home && *home) {
 +    return base::FilePath(home).Append(".config").Append("vulcanium");
++  }
++  return base::FilePath("/tmp").Append("vulcanium");
++}
++base::FilePath GetVulcaniumCacheDir() {
++  if (const char* xdg = std::getenv("XDG_CACHE_HOME"); xdg && *xdg) {
++    return base::FilePath(xdg).Append("vulcanium");
++  }
++  if (const char* home = std::getenv("HOME"); home && *home) {
++    return base::FilePath(home).Append(".cache").Append("vulcanium");
 +  }
 +  return base::FilePath("/tmp").Append("vulcanium");
 +}
@@ -1375,25 +1447,41 @@
 +    base::DictValue state;
 +    state.Set("available", false);
 +    state.Set("enabled", false);
++    state.Set("lastSent", "");
 +    ResolveJavascriptCallback(base::Value(callback_id),
 +                              base::Value(std::move(state)));
 +    return;
 +  }
 +  const base::FilePath disabled_path =
 +      GetVulcaniumConfigDir().Append("telemetry_disabled");
++  const base::FilePath last_sent_path =
++      GetVulcaniumCacheDir().Append("telemetry_last_sent");
 +  base::ThreadPool::PostTaskAndReplyWithResult(
 +      FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
-+      base::BindOnce([](base::FilePath path) { return !base::PathExists(path); },
-+                     disabled_path),
++      base::BindOnce(
++          [](base::FilePath disabled, base::FilePath sent_file) {
++            base::DictValue state;
++            state.Set("available", true);
++            state.Set("enabled", !base::PathExists(disabled));
++            std::string last_sent;
++            base::File::Info info;
++            if (base::GetFileInfo(sent_file, &info)) {
++              base::Time::Exploded ex;
++              info.last_modified.UTCExplode(&ex);
++              last_sent = base::StringPrintf(
++                  "%04d-%02d-%02d %02d:%02d UTC",
++                  ex.year, ex.month, ex.day_of_month, ex.hour, ex.minute);
++            }
++            state.Set("lastSent", last_sent);
++            return state;
++          },
++          disabled_path, last_sent_path),
 +      base::BindOnce(&AboutHandler::OnGotVulcaniumTelemetryEnabled,
 +                     weak_factory_.GetWeakPtr(), callback_id));
 +}
 +
 +void AboutHandler::OnGotVulcaniumTelemetryEnabled(std::string callback_id,
-+                                                   bool enabled) {
-+  base::DictValue state;
-+  state.Set("available", true);
-+  state.Set("enabled", enabled);
++                                                   base::DictValue state) {
 +  ResolveJavascriptCallback(base::Value(callback_id),
 +                            base::Value(std::move(state)));
 +}
@@ -1457,6 +1545,22 @@
 +  result.Set("message", message);
 +  ResolveJavascriptCallback(base::Value(callback_id), base::Value(std::move(result)));
 +}
++
++void AboutHandler::HandleResetVulcaniumClientId(
++    const base::ListValue& args) {
++  if (args.size() < 1 || !args[0].is_string()) {
++    return;
++  }
++  AllowJavascript();
++  const std::string& callback_id = args[0].GetString();
++  ResetVulcaniumClientId(
++      base::BindOnce(&AboutHandler::OnResetVulcaniumClientId,
++                     weak_factory_.GetWeakPtr(), callback_id));
++}
++
++void AboutHandler::OnResetVulcaniumClientId(std::string callback_id) {
++  ResolveJavascriptCallback(base::Value(callback_id), base::Value(true));
++}
 +#endif  // BUILDFLAG(IS_LINUX)
 +
  }  // namespace settings
@@ -1472,27 +1576,29 @@
 +
  /**
   * Enumeration of all possible update statuses. The string literals must match
-@@ -58,4 +62,12 @@
+@@ -58,4 +62,13 @@
    /** Opens the help page. */
    openHelpPage(): void;
  
 +  // <if expr="is_linux">
 +  getVulcaniumTelemetryEnabled():
-+      Promise<{available: boolean, enabled: boolean}>;
++      Promise<{available: boolean, enabled: boolean, lastSent: string}>;
 +  setVulcaniumTelemetryEnabled(enabled: boolean): void;
 +  getVulcaniumTelemetryPreview(): Promise<string>;
 +  sendVulcaniumTelemetryNow(): Promise<{ok: boolean, message: string}>;
++  resetVulcaniumClientId(): Promise<boolean>;
 +  // </if>
 +
    // <if expr="_google_chrome">
-@@ -94,5 +106,25 @@
+@@ -94,5 +107,30 @@
    openHelpPage() {
      chrome.send('openHelpPage');
    }
 +
 +  // <if expr="is_linux">
 +  getVulcaniumTelemetryEnabled() {
-+    return sendWithPromise<{available: boolean, enabled: boolean}>(
++    return sendWithPromise<
++        {available: boolean, enabled: boolean, lastSent: string}>(
 +        'getVulcaniumTelemetryEnabled');
 +  }
 +
@@ -1507,6 +1613,10 @@
 +  sendVulcaniumTelemetryNow() {
 +    return sendWithPromise<{ok: boolean, message: string}>(
 +        'sendVulcaniumTelemetryNow');
++  }
++
++  resetVulcaniumClientId() {
++    return sendWithPromise<boolean>('resetVulcaniumClientId');
 +  }
 +  // </if>
  
@@ -1523,7 +1633,7 @@
 +// </if>
  
  import {PrefServiceObserverMixinLit} from '/shared/settings/prefs2/pref_service_observer_mixin_lit.js';
-@@ -95,6 +99,16 @@
+@@ -95,6 +99,17 @@
        // <if expr="_google_chrome">
        feedbackAllowedPref_: {type: Object},
        // </if>
@@ -1536,11 +1646,12 @@
 +      vulcaniumTelemetrySending_: {type: Boolean},
 +      vulcaniumTelemetryStatus_: {type: String},
 +      vulcaniumTelemetryStatusOk_: {type: Boolean},
++      vulcaniumTelemetryLastSent_: {type: String},
 +      // </if>
      };
    }
  
-@@ -132,6 +146,16 @@
+@@ -132,6 +147,17 @@
        chrome.settingsPrivate.PrefObject<boolean>|undefined;
    // </if>
  
@@ -1552,12 +1663,13 @@
 +  protected accessor vulcaniumTelemetrySending_: boolean = false;
 +  protected accessor vulcaniumTelemetryStatus_: string = '';
 +  protected accessor vulcaniumTelemetryStatusOk_: boolean = false;
++  protected accessor vulcaniumTelemetryLastSent_: string = '';
 +  // </if>
 +
    private aboutBrowserProxy_: AboutPageBrowserProxy =
        AboutPageBrowserProxyImpl.getInstance();
  
-@@ -148,5 +170,12 @@
+@@ -148,5 +172,13 @@
      // <if expr="_google_chrome">
      this.mirrorPref('feedback_allowed', 'feedbackAllowedPref_');
      // </if>
@@ -1566,11 +1678,12 @@
 +    this.aboutBrowserProxy_.getVulcaniumTelemetryEnabled().then(state => {
 +      this.vulcaniumTelemetryAvailable_ = state.available;
 +      this.vulcaniumTelemetryEnabled_ = state.enabled;
++      this.vulcaniumTelemetryLastSent_ = state.lastSent || '';
 +    });
 +    // </if>
    }
  
-@@ -349,4 +380,48 @@
+@@ -349,4 +383,64 @@
    }
    // </if>
  
@@ -1609,10 +1722,26 @@
 +      this.vulcaniumTelemetryStatusOk_ = res.ok;
 +      if (res.ok) {
 +        this.vulcaniumTelemetryDialogOpen_ = false;
++        this.aboutBrowserProxy_.getVulcaniumTelemetryEnabled().then(state => {
++          this.vulcaniumTelemetryLastSent_ = state.lastSent || '';
++        });
 +      }
 +    }).catch(() => {
 +      this.vulcaniumTelemetrySending_ = false;
 +      this.vulcaniumTelemetryStatus_ = 'Failed to send telemetry.';
++      this.vulcaniumTelemetryStatusOk_ = false;
++    });
++  }
++
++  protected onVulcaniumResetIdClick_() {
++    this.aboutBrowserProxy_.resetVulcaniumClientId().then(() => {
++      this.vulcaniumTelemetryStatus_ = 'Anonymous client ID reset.';
++      this.vulcaniumTelemetryStatusOk_ = true;
++      return this.aboutBrowserProxy_.getVulcaniumTelemetryPreview();
++    }).then(json => {
++      this.vulcaniumTelemetryPreviewJson_ = json;
++    }).catch(() => {
++      this.vulcaniumTelemetryStatus_ = 'Failed to reset client ID.';
 +      this.vulcaniumTelemetryStatusOk_ = false;
 +    });
 +  }
@@ -1621,7 +1750,7 @@
    // <if expr="not is_chromeos">
 --- a/chrome/browser/resources/settings/about_page/about_page_action_rows.html.ts
 +++ b/chrome/browser/resources/settings/about_page/about_page_action_rows.html.ts
-@@ -36,4 +36,85 @@
+@@ -36,4 +36,91 @@
 +<if expr="is_linux">
 +${this.vulcaniumTelemetryAvailable_ ? html`
 +  <div class="cr-row two-line hr" id="vulcaniumTelemetryRow">
@@ -1646,7 +1775,7 @@
 +    <div class="flex cr-padded-text">
 +      <div>Manual Report</div>
 +      <div class="secondary">
-+        Preview the exact JSON payload before sending.
++        Preview the exact JSON payload before sending.${this.vulcaniumTelemetryLastSent_ ? html` Last sent: ${this.vulcaniumTelemetryLastSent_}.` : ''}
 +      </div>
 +      ${this.vulcaniumTelemetryStatus_ ? html`
 +        <div style="margin-top: 4px; font-size: 12px;
@@ -1688,6 +1817,12 @@
 +        ` : ''}
 +      </div>
 +      <div slot="button-container">
++        <cr-button class="cancel-button" id="vulcaniumTelemetryResetIdBtn"
++            style="margin-inline-end: auto;"
++            ?disabled="${this.vulcaniumTelemetrySending_}"
++            @click="${this.onVulcaniumResetIdClick_}">
++          Reset ID
++        </cr-button>
 +        <cr-button class="cancel-button"
 +            ?disabled="${this.vulcaniumTelemetrySending_}"
 +            @click="${this.onVulcaniumTelemetryDialogCancel_}">
