@@ -171,6 +171,13 @@ cmd_build() {
   done
 
   ensure_release_conf
+  local secret_env="${HOME}/.config/vulcanium/build-secret.env"
+  if [[ -f "$secret_env" ]]; then
+    set -a
+    # shellcheck source=/dev/null
+    source "$secret_env"
+    set +a
+  fi
   local flags=(-e --noconfirm)
   if (( incremental )); then
     flags=(-e -f --noconfirm)

@@ -604,10 +604,11 @@
    workaroundsForHardwareGpu: ['Driver Bug Workarounds for Hardware GPU', 'ul'],
    problemsForHardwareGpu: ['Problems Detected for Hardware GPU', 'ul'],
    logMessages: ['Log Messages', 'ul'],
-@@ -332,6 +333,10 @@
+@@ -332,7 +333,12 @@
  export class InfoViewElement extends CustomElement {
    browserBridge?: BrowserBridge;
    sections?: Sections;
++  private lastVulcaniumReportMd_: string = '';
 +  // <if expr="enable_vulkan">
 +  private lastVulkanInfoRaw_: string|null = null;
 +  private lastParsedVulkanInfo_: VulkanInfo|null = null;
@@ -615,7 +616,27 @@
  
    static override get template() {
      return getTemplate();
-@@ -532,10 +537,32 @@
+   }
+@@ -454,6 +460,18 @@
+       const filename = `about-gpu-${
+           new Date().toISOString().replace(/[^a-z0-9-]/ig, '-')}.txt`;
+       saveData(blob, filename);
+     });
++
++    const copyReportButton = this.getRequiredElement('#copy-vulcanium-report');
++    copyReportButton.onclick = (() => {
++      if (!this.lastVulcaniumReportMd_) {
++        return;
++      }
++      const orig = copyReportButton.textContent || 'Copy Vulcanium Bug Report';
++      navigator.clipboard?.writeText(this.lastVulcaniumReportMd_).then(() => {
++        copyReportButton.textContent = 'Copied!';
++        setTimeout(() => { copyReportButton.textContent = orig; }, 1800);
++      }).catch(() => {});
++    });
+ 
+     // Add a copy handler to massage the text for plain text.
+@@ -532,10 +554,34 @@
      if (gpuInfo) {
        // Not using jstemplate here for blocklist status because we construct
        // href from data, which jstemplate can't seem to do.
@@ -646,6 +667,8 @@
              gpuInfo.featureStatus, sections.featureStatus.list,
 -            sections.problems, sections.workarounds);
 +            sections.problems, sections.workarounds, dashboardArg);
++        this.lastVulcaniumReportMd_ = this.buildVulcaniumReportMd_(
++            gpuInfo as unknown as Record<string, unknown>, dashboardArg);
        } else {
          sections.featureStatus.list.textContent = '';
          sections.problems.list.hidden = true;
@@ -806,6 +829,62 @@
      // problems list
      this.updateSectionList_(
          problems, featureInfo.problems,
+@@ -886,6 +1003,55 @@
+       dawnInfoList.appendChild(infoEl);
+     }
+   }
++
++  private buildVulcaniumReportMd_(
++      gpuInfo: Record<string, unknown>,
++      vulkanDashboard?: VulkanDashboardData|null): string {
++    const env = (gpuInfo['vulcaniumEnv'] || {}) as Record<string, unknown>;
++    const findBasic = (desc: string): string => {
++      const rows = (gpuInfo['basicInfo'] || []) as Array<Record<string, unknown>>;
++      const row = rows.find(
++          (r) => String(r['description'] || '').toLowerCase() === desc);
++      return row ? String(row['value'] || '') : '';
++    };
++    const fsObj = (gpuInfo['featureStatus'] || {}) as Record<string, unknown>;
++    const fs = (fsObj['featureStatus'] || {}) as Record<string, unknown>;
++    const backend = String(fs['skia_graphite'] || '').startsWith('enabled') ?
++        'SkiaGraphite' :
++        String(fs['vulkan'] || '').startsWith('enabled') ? 'GaneshVulkan' :
++                                                           'OpenGL';
++    const webgpu = String(fs['webgpu'] || 'unknown');
++    const decCodecs = vulkanDashboard ?
++        vulkanDashboard.codecs.filter((c) => c.decodeBadge)
++            .map((c) => c.codec) :
++        [];
++    const encCodecs = vulkanDashboard ?
++        vulkanDashboard.codecs.filter((c) => c.encodeBadge)
++            .map((c) => c.codec) :
++        [];
++    const getItem = (label: string): string => {
++      const hit = vulkanDashboard?.items.find((i) => i.label === label);
++      return hit ? hit.value : 'unknown';
++    };
++    const gpuName = findBasic('gl_renderer') ||
++        String(env['gpuVendor'] || '') + ':' + String(env['gpuDevice'] || '');
++    const driver = [env['driverVendor'], env['driverVersion']].filter(Boolean)
++                       .join(' ') ||
++        'unknown';
++    const vkVer = vulkanDashboard?.vulkanVersion || 'unknown';
++    const sys = [env['distro'], env['kernel'], env['sessionType'],
++                 env['compositor']].filter(Boolean)
++                    .join(' / ') ||
++        'linux';
++    return [
++      '### Vulcanium Hardware Report',
++      `- **GPU & Driver:** ${gpuName} (${driver}, Vulkan ${vkVer})`,
++      `- **Render & Wayland:** ${backend} | WebGPU: ${webgpu} | Explicit Sync: ${getItem('Wayland Explicit Sync')} | HDR: ${getItem('Wayland Color Management')} | DMA-BUF Modifiers: ${getItem('DMA-BUF Modifiers')}`,
++      `- **Vulkan Video Decode:** ${decCodecs.length ? decCodecs.join(', ') : 'None'}`,
++      `- **Vulkan Video Encode:** ${encCodecs.length ? encCodecs.join(', ') : 'None'}`,
++      `- **System:** ${sys}`,
++    ].join('\n');
++  }
+ }
+ 
+ declare global {
 --- a/content/browser/resources/gpu/info_view.html
 +++ b/content/browser/resources/gpu/info_view.html
 @@ -102,6 +102,105 @@
@@ -914,6 +993,12 @@
    /*
    This class is used to show text that is only available
    when the user copies text or downloads the report to a file.
+@@ -115,4 +214,5 @@
+ <style id="dynamic-style"></style>
+ <div>
+   <button id="download-to-file">Download Report to File</button>
++  <button id="copy-vulcanium-report" style="margin-left: 8px;">Copy Vulcanium Bug Report</button>
+ </div>
 --- a/ui/ozone/platform/wayland/host/wayland_wp_color_manager.cc
 +++ b/ui/ozone/platform/wayland/host/wayland_wp_color_manager.cc
 @@ -459,6 +459,22 @@

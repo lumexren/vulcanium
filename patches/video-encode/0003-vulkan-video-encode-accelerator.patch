@@ -276,7 +276,7 @@
 +#endif  // MEDIA_GPU_VULKAN_VULKAN_VIDEO_ENCODE_ACCELERATOR_H_
 --- /dev/null
 +++ b/media/gpu/vulkan/vulkan_video_encode_accelerator.cc
-@@ -0,0 +1,4011 @@
+@@ -0,0 +1,4014 @@
 +// Copyright 2026 The Vulcanium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -3161,7 +3161,8 @@
 +    SetOptionalAVOpt(codec_context_.get(), "tune", "ll");
 +    if (config.require_low_delay || num_temporal_layers_ > 1) {
 +      SetOptionalAVOpt(codec_context_.get(), "usage", "stream");
-+      SetOptionalAVOptInt(codec_context_.get(), "async_depth", 2);
++      SetOptionalAVOptInt(codec_context_.get(), "async_depth",
++                          config.require_low_delay ? 1 : 2);
 +    } else {
 +      SetOptionalAVOptInt(codec_context_.get(), "async_depth", 2);
 +    }
@@ -3170,7 +3171,9 @@
 +  }
 +  if (is_display) {
 +    const auto* copy_info = VulkanVideoDevice::GetInstance()->GetCopyInfo();
-+    if (copy_info && copy_info->vendor_id == 0x10de) {
++    if (copy_info && (copy_info->vendor_id == 0x10de ||
++                      copy_info->vendor_id == 0x1002 ||
++                      copy_info->vendor_id == 0x8086)) {
 +      codec_context_->qmin = 16;
 +      codec_context_->qmax = 42;
 +    }

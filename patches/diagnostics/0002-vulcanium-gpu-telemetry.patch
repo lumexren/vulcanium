@@ -235,12 +235,14 @@
  
  #include "base/base_switches.h"
  #include "base/check.h"
-@@ -57,6 +60,29 @@
+@@ -57,6 +60,33 @@
  #include "ui/base/resource/scoped_startup_resource_bundle.h"
  #include "ui/gfx/native_ui_types.h"
  #include "ui/views/views_switches.h"
++#include "base/containers/span.h"
 +#include "base/files/file_util.h"
 +#include "base/functional/bind.h"
++#include "base/json/json_reader.h"
 +#include "base/json/json_writer.h"
 +#include "base/logging.h"
 +#include "base/memory/weak_ptr.h"
@@ -254,6 +256,8 @@
 +#include "base/values.h"
 +#include "components/version_info/version_info.h"
 +#include "content/public/browser/gpu_data_manager.h"
++#include "crypto/hash.h"
++#include "crypto/hmac.h"
 +#include "gpu/config/gpu_finch_features.h"
 +#include "gpu/config/gpu_info.h"
 +#include "media/base/video_codecs.h"
@@ -265,7 +269,7 @@
  
  #if BUILDFLAG(IS_WIN)
  #include "services/webnn/webnn_switches.h"
-@@ -295,9 +321,470 @@
+@@ -295,9 +321,667 @@
        /*auto_expire=*/false, /*should_animate=*/false);
  }
  
@@ -406,6 +410,66 @@
 +  return created;
 +}
 +
++#ifndef VULCANIUM_TELEMETRY_SECRET
++#define VULCANIUM_TELEMETRY_SECRET ""
++#endif
++
++struct VulcaniumChallengeProof {
++  std::string nonce;
++  std::string ts;
++  std::string token;
++  std::string pow;
++  std::string sig;
++};
++
++bool HasLeadingZeroBits(base::span<const uint8_t> bytes, int bits) {
++  const int full_bytes = bits / 8;
++  const int rem_bits = bits % 8;
++  for (int i = 0; i < full_bytes; ++i) {
++    if (static_cast<size_t>(i) >= bytes.size() || bytes[i] != 0) {
++      return false;
++    }
++  }
++  if (rem_bits > 0) {
++    if (static_cast<size_t>(full_bytes) >= bytes.size()) {
++      return false;
++    }
++    const uint8_t mask = static_cast<uint8_t>((0xffu << (8 - rem_bits)) & 0xffu);
++    if ((bytes[full_bytes] & mask) != 0) {
++      return false;
++    }
++  }
++  return true;
++}
++
++std::string SolveVulcaniumPow(const std::string& nonce,
++                              const std::string& body,
++                              int bits) {
++  const int clamped = std::clamp(bits, 1, 24);
++  const std::string prefix = nonce + "." + body + ".";
++  for (uint32_t counter = 0; counter < 2000000u; ++counter) {
++    std::string candidate = prefix + base::NumberToString(counter);
++    auto digest = crypto::hash::Sha256(candidate);
++    if (HasLeadingZeroBits(digest, clamped)) {
++      return base::NumberToString(counter);
++    }
++  }
++  return "";
++}
++
++std::string SignVulcaniumReport(const std::string& secret,
++                                const std::string& ts,
++                                const std::string& nonce,
++                                const std::string& body) {
++  if (secret.empty()) {
++    return "";
++  }
++  std::string msg = ts + "." + nonce + "." + body;
++  auto mac = crypto::hmac::SignSha256(base::as_byte_span(secret),
++                                      base::as_byte_span(msg));
++  return base::HexEncodeLower(mac);
++}
++
 +void SendVulcaniumTelemetryAttempt(int retries_left) {
 +  if (!base::FeatureList::IsEnabled(features::kVulcaniumTelemetry) ||
 +      !g_browser_process || !g_browser_process->shared_url_loader_factory()) {
@@ -479,7 +543,7 @@
 +  }
 +
 +  const std::string dedup_key = base::JoinString(
-+      {"v2c", app_version, variant, gpu_vendor, gpu_device, driver_version,
++      {"v3a", app_version, variant, gpu_vendor, gpu_device, driver_version,
 +       vulkan_api, backend},
 +      "|");
 +  const base::FilePath cache_dir = GetVulcaniumDir("XDG_CACHE_HOME", ".cache");
@@ -560,8 +624,11 @@
 +      base::ToLowerASCII(gpu_info.gl_renderer).find("swiftshader") !=
 +          std::string::npos;
 +
++  const std::string video_decoder_active =
++      software_fallback ? "software" : (!dec_codecs.empty() ? "vulkan" : "none");
++
 +  base::DictValue payload;
-+  payload.Set("schema_version", 2);
++  payload.Set("schema_version", 3);
 +  payload.Set("app_version", app_version);
 +  payload.Set("variant", variant);
 +  payload.Set("gpu_vendor", gpu_vendor);
@@ -584,6 +651,9 @@
 +              base::JoinString(
 +                  std::vector<std::string>(enc_codecs.begin(), enc_codecs.end()),
 +                  ","));
++  payload.Set("video_decoder_active", video_decoder_active);
++  payload.Set("decode_fallback_count", 0);
++  payload.Set("gpu_crash_count", 0);
 +
 +  const char* env_url = std::getenv("VULCANIUM_TELEMETRY_URL");
 +  const GURL endpoint(
@@ -643,14 +713,15 @@
 +                !g_browser_process->shared_url_loader_factory()) {
 +              return;
 +            }
-+            auto request = std::make_unique<network::ResourceRequest>();
-+            request->url = std::move(endpoint_arg);
-+            request->method = "POST";
-+            request->credentials_mode = network::mojom::CredentialsMode::kOmit;
-+            request->load_flags =
++            auto challenge_req = std::make_unique<network::ResourceRequest>();
++            challenge_req->url = endpoint_arg.Resolve("/v1/challenge");
++            challenge_req->method = "GET";
++            challenge_req->credentials_mode =
++                network::mojom::CredentialsMode::kOmit;
++            challenge_req->load_flags =
 +                net::LOAD_DO_NOT_SAVE_COOKIES | net::LOAD_DISABLE_CACHE;
-+            request->headers.SetHeader("X-Vulcanium-Client",
-+                                       "vulcanium-telemetry/2");
++            challenge_req->headers.SetHeader("X-Vulcanium-Client",
++                                             "vulcanium-telemetry/3");
 +
 +            constexpr net::NetworkTrafficAnnotationTag kTrafficAnnotation =
 +                net::DefineNetworkTrafficAnnotation("vulcanium_gpu_telemetry",
@@ -670,40 +741,170 @@
 +          setting: "Controlled by chrome://flags/#vulcanium-telemetry."
 +        })");
 +
-+            auto loader = network::SimpleURLLoader::Create(std::move(request),
-+                                                           kTrafficAnnotation);
-+            loader->AttachStringForUpload(*json_body, "application/json");
-+            loader->SetTimeoutDuration(base::Seconds(10));
-+            auto* loader_ptr = loader.get();
-+            loader_ptr->DownloadToString(
++            auto ch_loader = network::SimpleURLLoader::Create(
++                std::move(challenge_req), kTrafficAnnotation);
++            ch_loader->SetTimeoutDuration(base::Seconds(10));
++            auto* ch_loader_ptr = ch_loader.get();
++            ch_loader_ptr->DownloadToString(
 +                g_browser_process->shared_url_loader_factory().get(),
 +                base::BindOnce(
-+                    [](std::unique_ptr<network::SimpleURLLoader> owned_loader,
-+                       base::FilePath cache_dir_inner,
-+                       base::FilePath last_sent_inner,
-+                       std::string dedup_key_inner,
-+                       std::optional<std::string> response_body) {
-+                      if (response_body.has_value()) {
-+                        base::ThreadPool::PostTask(
-+                            FROM_HERE,
-+                            {base::MayBlock(), base::TaskPriority::BEST_EFFORT},
-+                            base::BindOnce(
-+                                [](base::FilePath dir,
-+                                   base::FilePath path,
-+                                   std::string key) {
-+                                  base::CreateDirectory(dir);
-+                                  base::WriteFile(path, key + "\n");
-+                                },
-+                                std::move(cache_dir_inner),
-+                                std::move(last_sent_inner),
-+                                std::move(dedup_key_inner)));
++                    [](std::unique_ptr<network::SimpleURLLoader> owned_ch,
++                       GURL post_url,
++                       base::FilePath cache_dir_step2,
++                       base::FilePath last_sent_step2,
++                       std::string dedup_key_step2,
++                       std::string body_str,
++                       std::optional<std::string> ch_body) {
++                      if (!ch_body.has_value()) {
++                        VLOG(1) << "VulcaniumTelemetry: challenge failed";
++                        return;
 +                      }
-+                      VLOG(1) << "VulcaniumTelemetry: upload "
-+                              << (response_body.has_value() ? "succeeded"
-+                                                            : "skipped/failed");
++                      auto parsed = base::JSONReader::ReadDict(
++                          *ch_body, base::JSON_PARSE_RFC);
++                      if (!parsed.has_value()) {
++                        return;
++                      }
++                      const std::string* nonce = parsed->FindString("nonce");
++                      const std::string* token = parsed->FindString("token");
++                      std::optional<double> ts_num = parsed->FindDouble("ts");
++                      std::optional<int> bits = parsed->FindInt("bits");
++                      if (!nonce || !token || !ts_num.has_value() ||
++                          !bits.has_value()) {
++                        return;
++                      }
++                      const std::string ts_str = base::NumberToString(
++                          static_cast<int64_t>(*ts_num));
++                      base::ThreadPool::PostTaskAndReplyWithResult(
++                          FROM_HERE, {base::TaskPriority::BEST_EFFORT},
++                          base::BindOnce(
++                              [](std::string n,
++                                 std::string t,
++                                 std::string tok,
++                                 int b,
++                                 std::string body)
++                                  -> std::optional<VulcaniumChallengeProof> {
++                                std::string pow = SolveVulcaniumPow(n, body, b);
++                                if (pow.empty()) {
++                                  return std::nullopt;
++                                }
++                                std::string sig = SignVulcaniumReport(
++                                    VULCANIUM_TELEMETRY_SECRET, t, n, body);
++                                return VulcaniumChallengeProof{
++                                    std::move(n), std::move(t), std::move(tok),
++                                    std::move(pow), std::move(sig)};
++                              },
++                              *nonce, ts_str, *token, *bits, body_str),
++                          base::BindOnce(
++                              [](GURL url_final,
++                                 base::FilePath dir_final,
++                                 base::FilePath path_final,
++                                 std::string key_final,
++                                 std::string body_final,
++                                 std::optional<VulcaniumChallengeProof> proof) {
++                                if (!proof.has_value() || !g_browser_process ||
++                                    !g_browser_process
++                                         ->shared_url_loader_factory()) {
++                                  return;
++                                }
++                                auto request =
++                                    std::make_unique<network::ResourceRequest>();
++                                request->url = std::move(url_final);
++                                request->method = "POST";
++                                request->credentials_mode =
++                                    network::mojom::CredentialsMode::kOmit;
++                                request->load_flags =
++                                    net::LOAD_DO_NOT_SAVE_COOKIES |
++                                    net::LOAD_DISABLE_CACHE;
++                                request->headers.SetHeader(
++                                    "X-Vulcanium-Client",
++                                    "vulcanium-telemetry/3");
++                                request->headers.SetHeader(
++                                    "X-Vulcanium-Nonce", proof->nonce);
++                                request->headers.SetHeader(
++                                    "X-Vulcanium-Ts", proof->ts);
++                                request->headers.SetHeader(
++                                    "X-Vulcanium-Token", proof->token);
++                                request->headers.SetHeader(
++                                    "X-Vulcanium-Pow", proof->pow);
++                                if (!proof->sig.empty()) {
++                                  request->headers.SetHeader(
++                                      "X-Vulcanium-Sig", proof->sig);
++                                }
++                                constexpr net::NetworkTrafficAnnotationTag
++                                    kPostAnnotation =
++                                        net::DefineNetworkTrafficAnnotation(
++                                            "vulcanium_gpu_telemetry_post",
++                                            R"(
++        semantics {
++          sender: "Vulcanium GPU Telemetry"
++          description:
++            "Sends anonymous GPU, driver, and Vulkan capability metadata once "
++            "per browser or driver update when chrome://flags/#vulcanium-telemetry "
++            "is enabled."
++          trigger: "Browser startup when GPU/driver/version changes."
++          data: "GPU vendor/device IDs, driver version, Vulkan/codec caps."
++          destination: OTHER
++        }
++        policy {
++          cookies_allowed: NO
++          setting: "Controlled by chrome://flags/#vulcanium-telemetry."
++        })");
++                                auto loader = network::SimpleURLLoader::Create(
++                                    std::move(request), kPostAnnotation);
++                                loader->AttachStringForUpload(
++                                    body_final, "application/json");
++                                loader->SetTimeoutDuration(base::Seconds(10));
++                                auto* loader_ptr = loader.get();
++                                loader_ptr->DownloadToString(
++                                    g_browser_process
++                                        ->shared_url_loader_factory()
++                                        .get(),
++                                    base::BindOnce(
++                                        [](std::unique_ptr<
++                                               network::SimpleURLLoader>
++                                               owned_loader,
++                                           base::FilePath dir_done,
++                                           base::FilePath path_done,
++                                           std::string key_done,
++                                           std::optional<std::string>
++                                               response_body) {
++                                          if (response_body.has_value()) {
++                                            base::ThreadPool::PostTask(
++                                                FROM_HERE,
++                                                {base::MayBlock(),
++                                                 base::TaskPriority::
++                                                     BEST_EFFORT},
++                                                base::BindOnce(
++                                                    [](base::FilePath dir,
++                                                       base::FilePath path,
++                                                       std::string key) {
++                                                      base::CreateDirectory(
++                                                          dir);
++                                                      base::WriteFile(
++                                                          path, key + "\n");
++                                                    },
++                                                    std::move(dir_done),
++                                                    std::move(path_done),
++                                                    std::move(key_done)));
++                                          }
++                                          VLOG(1)
++                                              << "VulcaniumTelemetry: upload "
++                                              << (response_body.has_value()
++                                                      ? "succeeded"
++                                                      : "skipped/failed");
++                                        },
++                                        std::move(loader), std::move(dir_final),
++                                        std::move(path_final),
++                                        std::move(key_final)),
++                                    4096);
++                              },
++                              std::move(post_url), std::move(cache_dir_step2),
++                              std::move(last_sent_step2),
++                              std::move(dedup_key_step2), body_str));
 +                    },
-+                    std::move(loader), std::move(cache_dir_arg),
-+                    std::move(last_sent_arg), std::move(dedup_key_arg)),
++                    std::move(ch_loader), std::move(endpoint_arg),
++                    std::move(cache_dir_arg), std::move(last_sent_arg),
++                    std::move(dedup_key_arg), *json_body),
 +                4096);
 +          },
 +          endpoint, cache_dir, last_sent_path, dedup_key));
@@ -736,6 +937,34 @@
  // On Android, ShowBadFlagsPrompt doesn't show the warning notification
  // for flags which are not available in about:flags.
  #if !BUILDFLAG(IS_ANDROID)
+--- a/chrome/browser/ui/startup/BUILD.gn
++++ b/chrome/browser/ui/startup/BUILD.gn
+@@ -15,6 +15,7 @@
+   # Allow browser tests that startup with --gcpw-signin flag.
+   # Defaults to !is_chrome_branded, but can be overridden via gn args.
+   can_test_gcpw_signin_startup = !is_chrome_branded
++  vulcanium_telemetry_secret = ""
+ }
+ 
+ buildflag_header("buildflags") {
+@@ -132,6 +133,9 @@
+     "bad_flags_prompt.cc",
+     "url_util.cc",
+   ]
++  if (vulcanium_telemetry_secret != "") {
++    defines = [ "VULCANIUM_TELEMETRY_SECRET=\"$vulcanium_telemetry_secret\"" ]
++  }
+   deps = [
+     ":startup",
+     "//base",
+@@ -178,6 +182,7 @@
+     "//components/vector_icons",
+     "//content/public/browser",
+     "//content/public/common",
++    "//crypto",
+     "//google_apis",
+     "//gpu/config",
+     "//media",
 --- a/content/browser/gpu/gpu_internals_ui.cc
 +++ b/content/browser/gpu/gpu_internals_ui.cc
 @@ -41,6 +41,7 @@
@@ -746,7 +975,7 @@
  #include "gpu/config/gpu_info.h"
  #include "gpu/config/gpu_lists_version.h"
  #include "gpu/config/gpu_preferences.h"
-@@ -799,6 +800,32 @@
+@@ -799,6 +800,33 @@
      workarounds.Append(workaround);
    feature_status.Set("workarounds", std::move(workarounds));
    gpu_info_val.Set("featureStatus", std::move(feature_status));
@@ -773,6 +1002,7 @@
 +    venv.Set("driverVersion", active.driver_version);
 +    venv.Set("gpuVendor", base::StringPrintf("0x%04x", active.vendor_id));
 +    venv.Set("gpuDevice", base::StringPrintf("0x%04x", active.device_id));
++    venv.Set("gpuCrashCount", GpuProcessHost::GetGpuCrashCount());
 +    gpu_info_val.Set("vulcaniumEnv", std::move(venv));
 +  }
 +#endif

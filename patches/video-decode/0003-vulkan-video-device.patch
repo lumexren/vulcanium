@@ -273,7 +273,7 @@
 +#endif  // MEDIA_GPU_VULKAN_VULKAN_VIDEO_DEVICE_H_
 --- /dev/null
 +++ b/media/gpu/vulkan/vulkan_video_device.cc
-@@ -0,0 +1,1379 @@
+@@ -0,0 +1,1404 @@
 +// Copyright 2026 The Vulcanium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -285,6 +285,7 @@
 +#include <unistd.h>
 +
 +#include <algorithm>
++#include <cctype>
 +#include <cstdlib>
 +#include <cstring>
 +#include <ios>
@@ -1066,13 +1067,37 @@
 +
 +bool VulkanVideoDevice::EnsureInitializedLocked() {
 +  if (!device_ctx_) {
++    const char* device_arg = nullptr;
++    if (const char* vk_dev_env = std::getenv("VULCANIUM_VK_DEVICE");
++        vk_dev_env && *vk_dev_env) {
++      device_arg = vk_dev_env;
++    } else if (const char* dri_prime = std::getenv("DRI_PRIME");
++               dri_prime && *dri_prime && std::string_view(dri_prime) != "0") {
++      bool all_digits = true;
++      for (unsigned char c : std::string_view(dri_prime)) {
++        if (!std::isdigit(c)) {
++          all_digits = false;
++          break;
++        }
++      }
++      if (all_digits) {
++        device_arg = dri_prime;
++      }
++    }
 +    AVDictionary* opts = nullptr;
 +    av_dict_set(&opts, "device_extensions",
 +                VK_KHR_EXTERNAL_FENCE_FD_EXTENSION_NAME, 0);
 +    int err = av_hwdevice_ctx_create(&device_ctx_, AV_HWDEVICE_TYPE_VULKAN,
-+                                     nullptr, opts, 0);
++                                     device_arg, opts, 0);
 +    av_dict_free(&opts);
 +    if (err < 0 || !device_ctx_) {
++      err = av_hwdevice_ctx_create(&device_ctx_, AV_HWDEVICE_TYPE_VULKAN,
++                                   device_arg, nullptr, 0);
++    }
++    if ((err < 0 || !device_ctx_) && device_arg != nullptr) {
++      LOG(WARNING) << "VulkanVideoDevice: requested device '" << device_arg
++                   << "' failed (" << AVErrorToString(err)
++                   << "); falling back to default device";
 +      err = av_hwdevice_ctx_create(&device_ctx_, AV_HWDEVICE_TYPE_VULKAN,
 +                                   nullptr, nullptr, 0);
 +    }
