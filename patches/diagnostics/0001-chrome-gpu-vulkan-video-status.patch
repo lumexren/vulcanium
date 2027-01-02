@@ -632,15 +632,6 @@
  // </if>
  
  /**
-@@ -110,7 +111,7 @@
-  * ```js
-  *   br = createElem('br');
-  *   p = createElem('p', 'hello world');
-- *   a = createElem('a', {href: 'https://google.com', textContent: 'Google'});
-+ *   a = createElem('a', {href: 'https://9oo91e.qjz9zk', textContent: 'Google'});
-  *   ul = createElement('ul', {}, [
-  *     createElem('li', 'apple'),
-  *     createElem('li', 'banana'),
 @@ -295,7 +296,7 @@
  }
  
@@ -690,15 +681,6 @@
      // Add a copy handler to massage the text for plain text.
      document.addEventListener('copy', (event) => {
        const text = this.getSelectionText(false);
-@@ -490,7 +508,7 @@
-         // from the Chrome version string "Chrome/0.0.0.0".
-         revisionIdentifier = clientInfo.version.split('/')[1]!;
-       }
--      return `https://chromium.googlesource.com/chromium/src/+/${
-+      return `https://chromium.9oo91esource.qjz9zk/chromium/src/+/${
-           revisionIdentifier}/${filepath}`;
-     }
- 
 @@ -531,10 +549,34 @@
      if (gpuInfo) {
        // Not using jstemplate here for blocklist status because we construct
