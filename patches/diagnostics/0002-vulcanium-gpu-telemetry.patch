@@ -1603,7 +1603,7 @@
    // <if expr="not is_chromeos">
 --- a/chrome/browser/resources/settings/about_page/about_page_action_rows.html.ts
 +++ b/chrome/browser/resources/settings/about_page/about_page_action_rows.html.ts
-@@ -36,4 +36,81 @@
+@@ -36,4 +36,83 @@
 +<if expr="is_linux">
 +  <div class="cr-row two-line hr" id="vulcaniumTelemetryRow">
 +    <div class="flex cr-padded-text">
@@ -1621,10 +1621,11 @@
 +        @change="${this.onVulcaniumTelemetryChange_}">
 +    </cr-toggle>
 +  </div>
++  ${this.vulcaniumTelemetryEnabled_ ? html`
 +  <div class="cr-row two-line continuation" id="vulcaniumTelemetrySendRow"
 +      style="padding-bottom: 10px;">
 +    <div class="flex cr-padded-text">
-+      <div>Manual Telemetry Report</div>
++      <div>Manual Report</div>
 +      <div class="secondary">
 +        Preview the exact JSON payload before sending.
 +      </div>
@@ -1642,6 +1643,7 @@
 +      Preview &amp; Send
 +    </cr-button>
 +  </div>
++  ` : ''}
 +  ${this.vulcaniumTelemetryDialogOpen_ ? html`
 +    <cr-dialog id="vulcaniumTelemetryDialog" show-on-attach
 +        @close="${this.onVulcaniumTelemetryDialogCancel_}">
