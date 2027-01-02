@@ -2,7 +2,7 @@
 
 pkgname=vulcanium
 pkgver=160.0.8195.44
-pkgrel=2
+pkgrel=3
 _launcher_ver=8
 _manual_clone=0
 _system_clang=0

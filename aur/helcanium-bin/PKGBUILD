@@ -2,7 +2,7 @@
 
 pkgname=helcanium-bin
 pkgver=160.0.8195.44
-pkgrel=2
+pkgrel=3
 pkgdesc="Helium Browser with native Wayland Vulkan rendering and Vulkan Video decoding/encoding (prebuilt)"
 arch=('x86_64')
 url="https://github.com/lumexren/vulcanium"
