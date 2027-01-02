@@ -55,7 +55,7 @@
 +#include <sys/utsname.h>
 +#endif
  #include "gpu/config/gpu_feature_info.h"
-@@ -445,6 +452,150 @@
+@@ -445,6 +452,155 @@
    return base::FeatureList::IsEnabled(kSkiaGraphiteUsePersistentCache);
  }
  
@@ -179,8 +179,13 @@
 +  if (cmd && cmd->HasSwitch("enable-wayland-drm-syncobj")) {
 +    return "enabled";
 +  }
-+  if (vendor_id == 0x10de && env.nvidia_major > 0 && env.nvidia_major < 570) {
-+    return "disabled";
++  if (vendor_id == 0x10de) {
++    const bool graphite =
++        (cmd && cmd->HasSwitch("enable-skia-graphite")) ||
++        base::FeatureList::IsEnabled(features::kSkiaGraphite);
++    if ((env.nvidia_major > 0 && env.nvidia_major < 570) || graphite) {
++      return "disabled";
++    }
 +  }
 +  return "enabled";
 +}
