@@ -306,7 +306,7 @@
  #if BUILDFLAG(IS_WIN)
      // These flags allow loading libraries from specified paths, which may
      // compromise process integrity and security.
-@@ -309,9 +342,1081 @@
+@@ -309,9 +342,1119 @@
        /*auto_expire=*/false, /*should_animate=*/false);
  }
  
@@ -423,6 +423,28 @@
 +    return "AV1";
 +  }
 +  return "";
++}
++
++int ReadSysfsVramGb() {
++  int best_gb = 0;
++  for (int i = 0; i < 8; ++i) {
++    const base::FilePath p(
++        base::StringPrintf("/sys/class/drm/card%d/device/mem_info_vram_total",
++                           i));
++    std::string raw;
++    if (base::ReadFileToStringWithMaxSize(p, &raw, 64)) {
++      base::TrimWhitespaceASCII(raw, base::TRIM_ALL, &raw);
++      uint64_t bytes = 0;
++      if (base::StringToUint64(raw, &bytes) && bytes > 0) {
++        const int gb = static_cast<int>(
++            (bytes + (512ULL * 1024 * 1024)) / (1024ULL * 1024 * 1024));
++        if (gb > best_gb) {
++          best_gb = std::clamp(gb, 1, 256);
++        }
++      }
++    }
++  }
++  return best_gb;
 +}
 +
 +int ReadVulcaniumCrashStateCount() {
@@ -852,7 +874,7 @@
 +                         std::clamp<int64_t>(samples->TotalCount(), 0, 100000))
 +                   : 0;
 +  };
-+  auto read_hist_max_bucket = [](const char* name) -> int {
++  auto read_hist_max_bucket = [](const char* name, int max_clamp) -> int {
 +    auto* h = base::StatisticsRecorder::FindHistogram(name);
 +    if (!h) {
 +      return 0;
@@ -871,7 +893,7 @@
 +        max_val = min;
 +      }
 +    }
-+    return std::clamp(max_val, 0, 20);
++    return std::clamp(max_val, 0, max_clamp);
 +  };
 +
 +  const int hw_decode_sessions =
@@ -885,7 +907,8 @@
 +  const bool wayland_tearing_control =
 +      read_hist_total("Vulcanium.Wayland.TearingControl") > 0;
 +  const int wayland_dmabuf_version =
-+      read_hist_max_bucket("Vulcanium.Wayland.DmabufVersion");
++      read_hist_max_bucket("Vulcanium.Wayland.DmabufVersion", 20);
++  const int vram_gb = read_hist_max_bucket("Vulcanium.Gpu.VramGb", 256);
 +
 +  base::DictValue payload;
 +  payload.Set("schema_version", 6);
@@ -899,7 +922,7 @@
 +  payload.Set("vulkan_api", vulkan_api);
 +  payload.Set("vulkan_driver", vulkan_driver);
 +  payload.Set("gpu_count", gpu_count);
-+  payload.Set("vram_gb", 0);
++  payload.Set("vram_gb", vram_gb);
 +  payload.Set("backend", backend);
 +  payload.Set("angle_backend", angle_backend);
 +  payload.Set("fractional_scaling", fractional_scaling);
@@ -1245,6 +1268,11 @@
 +            const auto& env = features::GetVulcaniumLinuxEnv();
 +            payload_arg.Set("client_id", GetOrCreateVulcaniumClientId());
 +            payload_arg.Set("gpu_crash_count", ReadVulcaniumCrashStateCount());
++            if (payload_arg.FindInt("vram_gb").value_or(0) == 0) {
++              if (const int sysfs_vram = ReadSysfsVramGb(); sysfs_vram > 0) {
++                payload_arg.Set("vram_gb", sysfs_vram);
++              }
++            }
 +            payload_arg.Set("distro", env.distro);
 +            payload_arg.Set("kernel", env.kernel);
 +            payload_arg.Set("session_type", env.session_type);
@@ -1302,6 +1330,11 @@
 +            const auto& env = features::GetVulcaniumLinuxEnv();
 +            payload_arg.Set("client_id", GetOrCreateVulcaniumClientId());
 +            payload_arg.Set("gpu_crash_count", ReadVulcaniumCrashStateCount());
++            if (payload_arg.FindInt("vram_gb").value_or(0) == 0) {
++              if (const int sysfs_vram = ReadSysfsVramGb(); sysfs_vram > 0) {
++                payload_arg.Set("vram_gb", sysfs_vram);
++              }
++            }
 +            payload_arg.Set("distro", env.distro);
 +            payload_arg.Set("kernel", env.kernel);
 +            payload_arg.Set("session_type", env.session_type);
@@ -1338,6 +1371,11 @@
 +            const auto& env = features::GetVulcaniumLinuxEnv();
 +            payload_arg.Set("client_id", GetOrCreateVulcaniumClientId());
 +            payload_arg.Set("gpu_crash_count", ReadVulcaniumCrashStateCount());
++            if (payload_arg.FindInt("vram_gb").value_or(0) == 0) {
++              if (const int sysfs_vram = ReadSysfsVramGb(); sysfs_vram > 0) {
++                payload_arg.Set("vram_gb", sysfs_vram);
++              }
++            }
 +            payload_arg.Set("distro", env.distro);
 +            payload_arg.Set("kernel", env.kernel);
 +            payload_arg.Set("session_type", env.session_type);
