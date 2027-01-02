@@ -1,0 +1,278 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+MODE="text"
+for arg in "$@"; do
+  case "$arg" in
+    --json) MODE="json" ;;
+    --bug-report) MODE="bug" ;;
+    -h|--help)
+      cat <<'EOF'
+Usage: vulcanium-diag [--json | --bug-report]
+
+Inspects Linux graphics environment, Wayland protocols, Vulkan ICDs,
+Vulkan Video extensions, flags files, and crash-guard state for Vulcanium.
+EOF
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $arg (use --help)" >&2
+      exit 2
+      ;;
+  esac
+done
+
+# OS / kernel / session
+distro="unknown"
+if [[ -r /etc/os-release ]]; then
+  distro=$(grep -E '^PRETTY_NAME=' /etc/os-release | head -n1 | cut -d= -f2- | tr -d '"')
+fi
+kernel=$(uname -r)
+session_type="${XDG_SESSION_TYPE:-unknown}"
+wayland_display="${WAYLAND_DISPLAY:-none}"
+desktop="${XDG_CURRENT_DESKTOP:-unknown}"
+
+# Wayland protocols
+wl_color_mgmt="unknown"
+wl_syncobj="unknown"
+wl_dmabuf="unknown"
+if command -v wayland-info >/dev/null 2>&1 && [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
+  wl_out=$(wayland-info 2>/dev/null || true)
+  [[ "$wl_out" == *"wp_color_management_v1"* ]] && wl_color_mgmt="yes" || wl_color_mgmt="no"
+  [[ "$wl_out" == *"wp_linux_drm_syncobj_manager_v1"* ]] && wl_syncobj="yes" || wl_syncobj="no"
+  [[ "$wl_out" == *"zwp_linux_dmabuf_v1"* ]] && wl_dmabuf="yes" || wl_dmabuf="no"
+fi
+
+# Vulkan ICDs
+declare -a icd_files=()
+for dir in /usr/share/vulkan/icd.d /etc/vulkan/icd.d; do
+  if [[ -d "$dir" ]]; then
+    while IFS= read -r f; do
+      icd_files+=("$f")
+    done < <(find "$dir" -maxdepth 1 -type f -name '*.json' 2>/dev/null | sort)
+  fi
+done
+
+# Vulkan GPUs & extensions
+vk_available="no"
+vk_gpus=""
+declare -a vk_exts_found=()
+if command -v vulkaninfo >/dev/null 2>&1; then
+  vk_sum=$(vulkaninfo --summary 2>/dev/null || true)
+  if [[ -n "$vk_sum" ]]; then
+    vk_available="yes"
+    vk_gpus=$(printf '%s\n' "$vk_sum" | awk '/deviceName|driverName|driverInfo|apiVersion|deviceType/ {print}' | sed 's/^[[:space:]]*//')
+  fi
+  vk_full=$(vulkaninfo 2>/dev/null || true)
+  for ext in \
+    VK_KHR_video_decode_queue \
+    VK_KHR_video_decode_h264 \
+    VK_KHR_video_decode_h265 \
+    VK_KHR_video_decode_vp9 \
+    VK_KHR_video_decode_av1 \
+    VK_KHR_video_encode_queue \
+    VK_KHR_video_encode_h264 \
+    VK_KHR_video_encode_h265 \
+    VK_KHR_video_encode_av1 \
+    VK_EXT_image_drm_format_modifier; do
+    if [[ "$vk_full" == *"$ext"* ]]; then
+      vk_exts_found+=("$ext")
+    fi
+  done
+fi
+
+# Flags files & conflict checks
+xdg_cfg="${XDG_CONFIG_HOME:-$HOME/.config}"
+declare -a flag_files=(
+  "/etc/vulcanium/default-flags.conf"
+  "$xdg_cfg/vulcanium-flags.conf"
+  "/etc/helcanium/default-flags.conf"
+  "$xdg_cfg/helcanium-flags.conf"
+)
+declare -a existing_flag_files=()
+declare -a warnings=()
+enable_features_vulc=0
+enable_features_hel=0
+
+for f in "${flag_files[@]}"; do
+  if [[ -f "$f" ]]; then
+    existing_flag_files+=("$f")
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      stripped="${line%%#*}"
+      [[ -n "${stripped//[[:space:]]/}" ]] || continue
+      for tok in $stripped; do
+        case "$tok" in
+          --disable-gpu|--disable-gpu-compositing)
+            warnings+=("$f: contains $tok (disables hardware acceleration)")
+            ;;
+          --enable-features=*Vaapi*|*AcceleratedVideoDecodeLinuxGL*)
+            warnings+=("$f: contains legacy VA-API flag ($tok); Vulcanium uses Vulkan Video")
+            ;;
+          --enable-features=*)
+            if [[ "$f" == *helcanium* ]]; then
+              enable_features_hel=$((enable_features_hel + 1))
+            else
+              enable_features_vulc=$((enable_features_vulc + 1))
+            fi
+            ;;
+        esac
+      done
+    done < "$f"
+  fi
+done
+if (( enable_features_vulc > 1 )); then
+  warnings+=("Multiple --enable-features entries across vulcanium flags files (launcher merges them, verify no unintended overrides)")
+fi
+if (( enable_features_hel > 1 )); then
+  warnings+=("Multiple --enable-features entries across helcanium flags files (launcher merges them, verify no unintended overrides)")
+fi
+
+# Crash-guard state
+xdg_cache="${XDG_CACHE_HOME:-$HOME/.cache}"
+crash_state_file="$xdg_cache/vulcanium/crash-state"
+crash_count="0"
+if [[ -f "$crash_state_file" ]]; then
+  crash_count=$(tr -dc '0-9' < "$crash_state_file" 2>/dev/null || echo "0")
+  [[ -n "$crash_count" ]] || crash_count="0"
+fi
+hel_crash_file="$xdg_cache/helcanium/crash-state"
+hel_crash_count="0"
+if [[ -f "$hel_crash_file" ]]; then
+  hel_crash_count=$(tr -dc '0-9' < "$hel_crash_file" 2>/dev/null || echo "0")
+  [[ -n "$hel_crash_count" ]] || hel_crash_count="0"
+fi
+
+json_escape() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$'\n'/\\n}"
+  s="${s//$'\r'/}"
+  s="${s//$'\t'/\\t}"
+  printf '%s' "$s"
+}
+
+json_array() {
+  local first=1
+  printf '['
+  for item in "$@"; do
+    if (( first )); then first=0; else printf ', '; fi
+    printf '"%s"' "$(json_escape "$item")"
+  done
+  printf ']'
+}
+
+if [[ "$MODE" == "json" ]]; then
+  printf '{\n'
+  printf '  "distro": "%s",\n' "$(json_escape "$distro")"
+  printf '  "kernel": "%s",\n' "$(json_escape "$kernel")"
+  printf '  "session_type": "%s",\n' "$(json_escape "$session_type")"
+  printf '  "wayland_display": "%s",\n' "$(json_escape "$wayland_display")"
+  printf '  "desktop": "%s",\n' "$(json_escape "$desktop")"
+  printf '  "env": {\n'
+  printf '    "VK_ICD_FILENAMES": "%s",\n' "$(json_escape "${VK_ICD_FILENAMES:-}")"
+  printf '    "VULCANIUM_VK_DEVICE": "%s",\n' "$(json_escape "${VULCANIUM_VK_DEVICE:-}")"
+  printf '    "DRI_PRIME": "%s"\n' "$(json_escape "${DRI_PRIME:-}")"
+  printf '  },\n'
+  printf '  "wayland_protocols": {\n'
+  printf '    "wp_color_management_v1": "%s",\n' "$wl_color_mgmt"
+  printf '    "wp_linux_drm_syncobj_manager_v1": "%s",\n' "$wl_syncobj"
+  printf '    "zwp_linux_dmabuf_v1": "%s"\n' "$wl_dmabuf"
+  printf '  },\n'
+  printf '  "vulkan_available": "%s",\n' "$vk_available"
+  printf '  "vulkan_icds": %s,\n' "$(json_array "${icd_files[@]}")"
+  printf '  "vulkan_extensions": %s,\n' "$(json_array "${vk_exts_found[@]}")"
+  printf '  "vulkan_gpus_summary": "%s",\n' "$(json_escape "$vk_gpus")"
+  printf '  "flags_files": %s,\n' "$(json_array "${existing_flag_files[@]}")"
+  printf '  "warnings": %s,\n' "$(json_array "${warnings[@]}")"
+  printf '  "crash_guard": {\n'
+  printf '    "vulcanium_crash_count": %s,\n' "$crash_count"
+  printf '    "helcanium_crash_count": %s\n' "$hel_crash_count"
+  printf '  }\n'
+  printf '}\n'
+  exit 0
+fi
+
+if [[ "$MODE" == "bug" ]]; then
+  cat <<EOF
+### Vulcanium Diagnostics Report
+- **OS / Kernel:** $distro / \`$kernel\`
+- **Session / Desktop:** \`$session_type\` / \`$desktop\` (WAYLAND_DISPLAY=\`$wayland_display\`)
+- **Wayland Protocols:** color_mgmt=\`$wl_color_mgmt\`, syncobj=\`$wl_syncobj\`, dmabuf=\`$wl_dmabuf\`
+- **Env:** VK_ICD_FILENAMES=\`${VK_ICD_FILENAMES:-unset}\`, VULCANIUM_VK_DEVICE=\`${VULCANIUM_VK_DEVICE:-unset}\`, DRI_PRIME=\`${DRI_PRIME:-unset}\`
+- **Crash Guard:** vulcanium=\`$crash_count\`, helcanium=\`$hel_crash_count\`
+
+**Vulkan ICDs (${#icd_files[@]}):**
+$(for f in "${icd_files[@]}"; do printf -- '- `%s`\n' "$f"; done)
+
+**Vulkan Video & Modifier Extensions (${#vk_exts_found[@]}):**
+$(if (( ${#vk_exts_found[@]} > 0 )); then for e in "${vk_exts_found[@]}"; do printf -- '- `%s`\n' "$e"; done; else echo '- (none detected or vulkaninfo not installed)'; fi)
+
+**Flags Files:**
+$(if (( ${#existing_flag_files[@]} > 0 )); then for f in "${existing_flag_files[@]}"; do printf -- '- `%s`\n' "$f"; done; else echo '- (none found)'; fi)
+EOF
+  if (( ${#warnings[@]} > 0 )); then
+    echo
+    echo "**Warnings:**"
+    for w in "${warnings[@]}"; do
+      printf -- '- %s\n' "$w"
+    done
+  fi
+  if [[ -n "$vk_gpus" ]]; then
+    echo
+    echo "**vulkaninfo --summary:**"
+    echo '```'
+    printf '%s\n' "$vk_gpus"
+    echo '```'
+  fi
+  exit 0
+fi
+
+echo "=== Vulcanium Diagnostics ==="
+echo "OS:              $distro"
+echo "Kernel:          $kernel"
+echo "Session:         $session_type (WAYLAND_DISPLAY=$wayland_display)"
+echo "Desktop:         $desktop"
+echo "Env:             VK_ICD_FILENAMES=${VK_ICD_FILENAMES:-<unset>} VULCANIUM_VK_DEVICE=${VULCANIUM_VK_DEVICE:-<unset>} DRI_PRIME=${DRI_PRIME:-<unset>}"
+echo
+echo "--- Wayland Protocols ---"
+echo "wp_color_management_v1:           $wl_color_mgmt"
+echo "wp_linux_drm_syncobj_manager_v1:  $wl_syncobj"
+echo "zwp_linux_dmabuf_v1:              $wl_dmabuf"
+echo
+echo "--- Vulkan ICDs (${#icd_files[@]}) ---"
+if (( ${#icd_files[@]} > 0 )); then
+  for f in "${icd_files[@]}"; do echo "  $f"; done
+else
+  echo "  (none found)"
+fi
+echo
+echo "--- Vulkan GPUs (vulkaninfo=$vk_available) ---"
+if [[ -n "$vk_gpus" ]]; then
+  printf '%s\n' "$vk_gpus" | sed 's/^/  /'
+else
+  echo "  (vulkaninfo not installed or no Vulkan device found)"
+fi
+echo
+echo "--- Vulkan Video & Modifier Extensions (${#vk_exts_found[@]}) ---"
+if (( ${#vk_exts_found[@]} > 0 )); then
+  for e in "${vk_exts_found[@]}"; do echo "  $e"; done
+else
+  echo "  (none detected)"
+fi
+echo
+echo "--- Flags Files ---"
+if (( ${#existing_flag_files[@]} > 0 )); then
+  for f in "${existing_flag_files[@]}"; do echo "  $f"; done
+else
+  echo "  (none found)"
+fi
+echo
+echo "--- Crash Guard ---"
+echo "vulcanium crash count: $crash_count ($crash_state_file)"
+echo "helcanium crash count: $hel_crash_count ($hel_crash_file)"
+if (( ${#warnings[@]} > 0 )); then
+  echo
+  echo "--- Warnings ---"
+  for w in "${warnings[@]}"; do echo "  [!] $w"; done
+fi
