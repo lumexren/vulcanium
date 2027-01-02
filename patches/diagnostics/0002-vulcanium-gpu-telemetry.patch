@@ -232,7 +232,7 @@
  #include <string>
  #include <string_view>
  #include <variant>
-@@ -60,6 +63,33 @@
+@@ -60,6 +63,34 @@
  #include "ui/base/resource/scoped_startup_resource_bundle.h"
  #include "ui/gfx/native_ui_types.h"
  #include "ui/views/views_switches.h"
@@ -263,10 +263,11 @@
 +#include "services/network/public/cpp/resource_request.h"
 +#include "services/network/public/cpp/shared_url_loader_factory.h"
 +#include "services/network/public/cpp/simple_url_loader.h"
++#include "services/network/public/mojom/url_response_head.mojom.h"
  
  #if BUILDFLAG(IS_WIN)
  #include "services/webnn/webnn_switches.h"
-@@ -166,10 +196,6 @@
+@@ -166,10 +197,6 @@
      // updating components won't be performed until shutdown.
      switches::kDisableBestEffortTasks,
  
@@ -277,7 +278,7 @@
  #if BUILDFLAG(IS_WIN)
      // These flags allow loading libraries from specified paths, which may
      // compromise process integrity and security.
-@@ -309,9 +335,863 @@
+@@ -309,9 +336,891 @@
        /*auto_expire=*/false, /*should_animate=*/false);
  }
  
@@ -813,9 +814,22 @@
 +             base::OnceCallback<void(bool, std::string)> cb_step2,
 +             std::optional<std::string> ch_body) {
 +            if (!ch_body.has_value()) {
-+              VLOG(1) << "VulcaniumTelemetry: challenge failed";
++              int code = 0;
++              if (owned_ch && owned_ch->ResponseInfo() &&
++                  owned_ch->ResponseInfo()->headers) {
++                code = owned_ch->ResponseInfo()->headers->response_code();
++              }
++              VLOG(1) << "VulcaniumTelemetry: challenge failed (HTTP " << code
++                      << ")";
 +              if (cb_step2) {
-+                std::move(cb_step2).Run(false, "Challenge request failed.");
++                std::string msg =
++                    code == 429
++                        ? "Rate limited — please wait a minute and try again."
++                        : (code > 0
++                               ? base::StringPrintf(
++                                     "Challenge failed (HTTP %d).", code)
++                               : "Challenge request failed (network error).");
++                std::move(cb_step2).Run(false, std::move(msg));
 +              }
 +              return;
 +            }
@@ -931,6 +945,13 @@
 +                                     cb_done,
 +                                 std::optional<std::string> response_body) {
 +                                const bool ok = response_body.has_value();
++                                int code = 0;
++                                if (!ok && owned_loader &&
++                                    owned_loader->ResponseInfo() &&
++                                    owned_loader->ResponseInfo()->headers) {
++                                  code = owned_loader->ResponseInfo()
++                                             ->headers->response_code();
++                                }
 +                                if (ok) {
 +                                  base::ThreadPool::PostTask(
 +                                      FROM_HERE,
@@ -951,10 +972,18 @@
 +                                        << (ok ? "succeeded"
 +                                               : "skipped/failed");
 +                                if (cb_done) {
-+                                  std::move(cb_done).Run(
-+                                      ok,
-+                                      ok ? "Telemetry sent successfully."
-+                                         : "Upload failed.");
++                                  std::string msg;
++                                  if (ok) {
++                                    msg = "Telemetry sent successfully.";
++                                  } else if (code == 429) {
++                                    msg = "Rate limited — please wait a minute and try again.";
++                                  } else if (code > 0) {
++                                    msg = base::StringPrintf(
++                                        "Upload failed (HTTP %d).", code);
++                                  } else {
++                                    msg = "Upload failed (network error).";
++                                  }
++                                  std::move(cb_done).Run(ok, std::move(msg));
 +                                }
 +                              },
 +                              std::move(loader), std::move(dir_final),
@@ -1479,7 +1508,7 @@
 +// </if>
  
  import {PrefServiceObserverMixinLit} from '/shared/settings/prefs2/pref_service_observer_mixin_lit.js';
-@@ -95,6 +99,14 @@
+@@ -95,6 +99,15 @@
        // <if expr="_google_chrome">
        feedbackAllowedPref_: {type: Object},
        // </if>
@@ -1490,11 +1519,12 @@
 +      vulcaniumTelemetryPreviewJson_: {type: String},
 +      vulcaniumTelemetrySending_: {type: Boolean},
 +      vulcaniumTelemetryStatus_: {type: String},
++      vulcaniumTelemetryStatusOk_: {type: Boolean},
 +      // </if>
      };
    }
  
-@@ -132,6 +144,14 @@
+@@ -132,6 +145,15 @@
        chrome.settingsPrivate.PrefObject<boolean>|undefined;
    // </if>
  
@@ -1504,6 +1534,7 @@
 +  protected accessor vulcaniumTelemetryPreviewJson_: string = '';
 +  protected accessor vulcaniumTelemetrySending_: boolean = false;
 +  protected accessor vulcaniumTelemetryStatus_: string = '';
++  protected accessor vulcaniumTelemetryStatusOk_: boolean = false;
 +  // </if>
 +
    private aboutBrowserProxy_: AboutPageBrowserProxy =
@@ -1521,7 +1552,7 @@
 +    // </if>
    }
  
-@@ -349,4 +375,44 @@
+@@ -349,4 +377,48 @@
    }
    // </if>
  
@@ -1533,6 +1564,7 @@
 +
 +  protected onVulcaniumTelemetryPreviewClick_() {
 +    this.vulcaniumTelemetryStatus_ = '';
++    this.vulcaniumTelemetryStatusOk_ = false;
 +    this.vulcaniumTelemetryPreviewJson_ = 'Loading...';
 +    this.vulcaniumTelemetryDialogOpen_ = true;
 +    this.aboutBrowserProxy_.getVulcaniumTelemetryPreview().then(json => {
@@ -1552,15 +1584,18 @@
 +  protected onVulcaniumTelemetryConfirmSend_() {
 +    this.vulcaniumTelemetrySending_ = true;
 +    this.vulcaniumTelemetryStatus_ = 'Sending...';
++    this.vulcaniumTelemetryStatusOk_ = false;
 +    this.aboutBrowserProxy_.sendVulcaniumTelemetryNow().then(res => {
 +      this.vulcaniumTelemetrySending_ = false;
 +      this.vulcaniumTelemetryStatus_ = res.message;
++      this.vulcaniumTelemetryStatusOk_ = res.ok;
 +      if (res.ok) {
 +        this.vulcaniumTelemetryDialogOpen_ = false;
 +      }
 +    }).catch(() => {
 +      this.vulcaniumTelemetrySending_ = false;
 +      this.vulcaniumTelemetryStatus_ = 'Failed to send telemetry.';
++      this.vulcaniumTelemetryStatusOk_ = false;
 +    });
 +  }
 +  // </if>
@@ -1568,7 +1603,7 @@
    // <if expr="not is_chromeos">
 --- a/chrome/browser/resources/settings/about_page/about_page_action_rows.html.ts
 +++ b/chrome/browser/resources/settings/about_page/about_page_action_rows.html.ts
-@@ -36,4 +36,66 @@
+@@ -36,4 +36,81 @@
 +<if expr="is_linux">
 +  <div class="cr-row two-line hr" id="vulcaniumTelemetryRow">
 +    <div class="flex cr-padded-text">
@@ -1578,22 +1613,34 @@
 +        <a href="https://vulcanium.lumexren.workers.dev" target="_blank">
 +          Hardware Compatibility
 +        </a>
-+        ${this.vulcaniumTelemetryStatus_ ? html`
-+          <span> · ${this.vulcaniumTelemetryStatus_}</span>
-+        ` : ''}
 +      </div>
 +    </div>
-+    <cr-button id="vulcaniumTelemetrySendBtn"
-+        style="margin-inline-end: 12px;"
-+        ?disabled="${this.vulcaniumTelemetrySending_}"
-+        @click="${this.onVulcaniumTelemetryPreviewClick_}">
-+      Send now
-+    </cr-button>
 +    <cr-toggle id="vulcaniumTelemetryToggle"
 +        aria-label="Vulcanium Telemetry"
 +        ?checked="${this.vulcaniumTelemetryEnabled_}"
 +        @change="${this.onVulcaniumTelemetryChange_}">
 +    </cr-toggle>
++  </div>
++  <div class="cr-row two-line continuation" id="vulcaniumTelemetrySendRow"
++      style="padding-bottom: 10px;">
++    <div class="flex cr-padded-text">
++      <div>Manual Telemetry Report</div>
++      <div class="secondary">
++        Preview the exact JSON payload before sending.
++      </div>
++      ${this.vulcaniumTelemetryStatus_ ? html`
++        <div style="margin-top: 4px; font-size: 12px;
++                    color: ${this.vulcaniumTelemetrySending_ ? 'inherit' :
++                        (this.vulcaniumTelemetryStatusOk_ ? '#81c995' : '#f28b82')};">
++          ${this.vulcaniumTelemetryStatus_}
++        </div>
++      ` : ''}
++    </div>
++    <cr-button id="vulcaniumTelemetrySendBtn"
++        ?disabled="${this.vulcaniumTelemetrySending_}"
++        @click="${this.onVulcaniumTelemetryPreviewClick_}">
++      Preview &amp; Send
++    </cr-button>
 +  </div>
 +  ${this.vulcaniumTelemetryDialogOpen_ ? html`
 +    <cr-dialog id="vulcaniumTelemetryDialog" show-on-attach
@@ -1605,13 +1652,16 @@
 +          https://vulcanium.lumexren.workers.dev/v1/report:
 +        </div>
 +        <pre id="vulcaniumTelemetryPreview"
-+            style="max-height: 320px; overflow: auto; padding: 10px;
-+                   border-radius: 6px; background: var(--cr-fallback-color-surface-variant, rgba(128,128,128,0.12));
++            style="width: 100%; box-sizing: border-box; max-height: 320px;
++                   overflow: auto; padding: 10px; border-radius: 6px;
++                   background: var(--cr-fallback-color-surface-variant, rgba(128,128,128,0.12));
 +                   font-family: monospace; font-size: 12px;
 +                   white-space: pre-wrap; word-break: break-word; margin: 0;"
 +        >${this.vulcaniumTelemetryPreviewJson_}</pre>
 +        ${this.vulcaniumTelemetryStatus_ ? html`
-+          <div class="secondary" style="margin-top: 8px;">
++          <div style="margin-top: 8px; font-size: 12px;
++                      color: ${this.vulcaniumTelemetrySending_ ? 'inherit' :
++                          (this.vulcaniumTelemetryStatusOk_ ? '#81c995' : '#f28b82')};">
 +            ${this.vulcaniumTelemetryStatus_}
 +          </div>
 +        ` : ''}
