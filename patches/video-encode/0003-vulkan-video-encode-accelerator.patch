@@ -276,7 +276,7 @@
 +#endif  // MEDIA_GPU_VULKAN_VULKAN_VIDEO_ENCODE_ACCELERATOR_H_
 --- /dev/null
 +++ b/media/gpu/vulkan/vulkan_video_encode_accelerator.cc
-@@ -0,0 +1,4014 @@
+@@ -0,0 +1,4018 @@
 +// Copyright 2026 The Vulcanium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -2937,7 +2937,11 @@
 +    p.rate_control_modes =
 +        VideoEncodeAccelerator::kConstantMode |
 +        VideoEncodeAccelerator::kVariableMode;
-+    p.scalability_modes = {SVCScalabilityMode::kL1T1};
++    p.scalability_modes = {
++        SVCScalabilityMode::kL1T1,
++        SVCScalabilityMode::kL1T2,
++        SVCScalabilityMode::kL1T3,
++    };
 +    p.gpu_supported_pixel_formats = {
 +        PIXEL_FORMAT_NV12, PIXEL_FORMAT_P010LE, PIXEL_FORMAT_ARGB,
 +        PIXEL_FORMAT_XRGB, PIXEL_FORMAT_ABGR,   PIXEL_FORMAT_XBGR,
