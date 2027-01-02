@@ -300,7 +300,7 @@
  #if BUILDFLAG(IS_WIN)
      // These flags allow loading libraries from specified paths, which may
      // compromise process integrity and security.
-@@ -309,9 +336,1007 @@
+@@ -309,9 +336,1013 @@
        /*auto_expire=*/false, /*should_animate=*/false);
  }
  
@@ -675,7 +675,8 @@
 +    }
 +    const int prof = static_cast<int>(p.profile);
 +    if (prof == static_cast<int>(media::HEVCPROFILE_MAIN10) ||
-+        prof == static_cast<int>(media::VP9PROFILE_PROFILE2)) {
++        prof == static_cast<int>(media::VP9PROFILE_PROFILE2) ||
++        prof == static_cast<int>(media::AV1PROFILE_PROFILE_MAIN)) {
 +      decode_10bit = true;
 +    }
 +  }
@@ -712,12 +713,15 @@
 +        }
 +        if (has_ext("VK_KHR_video_decode_h265")) {
 +          dec_codecs.insert("HEVC");
++          decode_10bit = true;
 +        }
 +        if (has_ext("VK_KHR_video_decode_vp9")) {
 +          dec_codecs.insert("VP9");
++          decode_10bit = true;
 +        }
 +        if (has_ext("VK_KHR_video_decode_av1")) {
 +          dec_codecs.insert("AV1");
++          decode_10bit = true;
 +        }
 +      }
 +      const bool pd_has_enc_q = has_ext("VK_KHR_video_encode_queue");
@@ -730,9 +734,11 @@
 +        }
 +        if (has_ext("VK_KHR_video_encode_h265")) {
 +          enc_codecs.insert("HEVC");
++          encode_10bit = true;
 +        }
 +        if (has_ext("VK_KHR_video_encode_av1")) {
 +          enc_codecs.insert("AV1");
++          encode_10bit = true;
 +        }
 +      }
 +    }
