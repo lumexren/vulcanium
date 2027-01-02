@@ -306,7 +306,7 @@
  #if BUILDFLAG(IS_WIN)
      // These flags allow loading libraries from specified paths, which may
      // compromise process integrity and security.
-@@ -309,9 +342,1080 @@
+@@ -309,9 +342,1081 @@
        /*auto_expire=*/false, /*should_animate=*/false);
  }
  
@@ -864,8 +864,9 @@
 +    int max_val = 0;
 +    for (auto it = samples->Iterator(); !it->Done(); it->Next()) {
 +      base::HistogramBase::Sample32 min = 0;
++      int64_t max = 0;
 +      base::HistogramBase::Count32 count = 0;
-+      it->Get(&min, nullptr, &count);
++      it->Get(&min, &max, &count);
 +      if (count > 0 && min > max_val) {
 +        max_val = min;
 +      }
