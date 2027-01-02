@@ -1,6 +1,6 @@
 --- a/content/browser/resources/gpu/vulkan_info.ts
 +++ b/content/browser/resources/gpu/vulkan_info.ts
-@@ -4,6 +4,34 @@
+@@ -4,6 +4,35 @@
  
  import {VulkanInfo_Deserialize} from './vulkan_info.mojom-webui.js';
  
@@ -11,6 +11,7 @@
 +}
 +
 +export interface VulkanDashboardItem {
++  group?: string;
 +  label: string;
 +  sublabel?: string;
 +  value: string;
@@ -35,7 +36,7 @@
  export class VulkanInfo {
    private vulkanInfo_: Record<string, unknown>;
  
-@@ -86,5 +114,570 @@
+@@ -86,6 +115,577 @@
      return result;
    }
  
@@ -512,6 +513,7 @@
 +          '';
 +      const sublabelParts = [vramPart, ...paths].filter(Boolean);
 +      items.push({
++        group: 'Video Pipeline',
 +        label: 'Vulkan Video Telemetry',
 +        sublabel: sublabelParts.join(' · ') || undefined,
 +        value: `Dec: ${decActive} · Enc: ${encActive}`,
@@ -522,6 +524,7 @@
 +
 +    if (foundSync) {
 +      items.push({
++        group: 'Wayland & Display',
 +        label: 'Wayland Explicit Sync',
 +        sublabel: syncNvMajor > 0 ? `NVIDIA ${syncNvMajor}` : undefined,
 +        value: syncStatusText === 'enabled' ? 'Enabled' : 'Disabled',
@@ -531,6 +534,7 @@
 +    }
 +    if (foundColorMgr) {
 +      items.push({
++        group: 'Wayland & Display',
 +        label: 'Wayland Color Management',
 +        sublabel: colorMgrCaps || 'SDR',
 +        value: hdrReadyState ? 'HDR Ready' : 'SDR Only',
@@ -547,6 +551,7 @@
 +      const enabled = envSync === 'enabled';
 +      syncStatusText = envSync;
 +      items.push({
++        group: 'Wayland & Display',
 +        label: 'Wayland Explicit Sync',
 +        sublabel: envNvMajor > 0 ? `NVIDIA ${envNvMajor}` : undefined,
 +        value: enabled ? 'Enabled' : 'Disabled',
@@ -557,6 +562,7 @@
 +      const hdrReady = envHdr === 'supported';
 +      hdrReadyState = hdrReady;
 +      items.push({
++        group: 'Wayland & Display',
 +        label: 'Wayland Color Management',
 +        sublabel: (vulcaniumEnv?.['compositor'] as string | undefined) || undefined,
 +        value: hdrReady ? 'HDR Ready' : 'Unknown',
@@ -588,6 +594,7 @@
 +        `${devices.length} GPUs detected · active: ${deviceName}` :
 +        deviceName;
 +    items.push({
++      group: 'Video Pipeline',
 +      label: 'Video Decode Reason',
 +      sublabel: gpuCountLabel,
 +      value: fallbackReason,
@@ -606,6 +613,7 @@
 +  }
    toString(): string {
      return JSON.stringify(this.vulkanInfo_, null, 2);
+   }
 --- a/content/browser/resources/gpu/info_view.ts
 +++ b/content/browser/resources/gpu/info_view.ts
 @@ -9,6 +9,7 @@
@@ -616,6 +624,15 @@
  // </if>
  
  /**
+@@ -110,7 +111,7 @@
+  * ```js
+  *   br = createElem('br');
+  *   p = createElem('p', 'hello world');
+- *   a = createElem('a', {href: 'https://google.com', textContent: 'Google'});
++ *   a = createElem('a', {href: 'https://9oo91e.qjz9zk', textContent: 'Google'});
+  *   ul = createElement('ul', {}, [
+  *     createElem('li', 'apple'),
+  *     createElem('li', 'banana'),
 @@ -295,7 +296,7 @@
  }
  
@@ -625,7 +642,7 @@
    clientInfo: ['Version Information', 'div'],
    basicInfo: ['Driver Information', 'div'],
    workarounds: ['Driver Bug Workarounds', 'ul'],
-@@ -310,7 +311,7 @@
+@@ -309,7 +310,7 @@
    diagnostics: ['Diagnostics', 'div'],
    basicInfoForHardwareGpu: ['Driver Information for Hardware GPU', 'div'],
    featureStatusForHardwareGpu:
@@ -634,7 +651,7 @@
    workaroundsForHardwareGpu: ['Driver Bug Workarounds for Hardware GPU', 'ul'],
    problemsForHardwareGpu: ['Problems Detected for Hardware GPU', 'ul'],
    logMessages: ['Log Messages', 'ul'],
-@@ -332,7 +333,12 @@
+@@ -333,6 +334,11 @@
  export class InfoViewElement extends CustomElement {
    browserBridge?: BrowserBridge;
    sections?: Sections;
@@ -646,13 +663,10 @@
  
    static override get template() {
      return getTemplate();
-   }
-@@ -454,6 +460,18 @@
-       const filename = `about-gpu-${
-           new Date().toISOString().replace(/[^a-z0-9-]/ig, '-')}.txt`;
+@@ -456,6 +462,18 @@
        saveData(blob, filename);
      });
-+
+ 
 +    const copyReportButton = this.getRequiredElement('#copy-vulcanium-report');
 +    copyReportButton.onclick = (() => {
 +      if (!this.lastVulcaniumReportMd_) {
@@ -664,9 +678,20 @@
 +        setTimeout(() => { copyReportButton.textContent = orig; }, 1800);
 +      }).catch(() => {});
 +    });
- 
++
      // Add a copy handler to massage the text for plain text.
-@@ -532,10 +554,34 @@
+     document.addEventListener('copy', (event) => {
+       const text = this.getSelectionText(false);
+@@ -490,7 +508,7 @@
+         // from the Chrome version string "Chrome/0.0.0.0".
+         revisionIdentifier = clientInfo.version.split('/')[1]!;
+       }
+-      return `https://chromium.googlesource.com/chromium/src/+/${
++      return `https://chromium.9oo91esource.qjz9zk/chromium/src/+/${
+           revisionIdentifier}/${filepath}`;
+     }
+ 
+@@ -531,10 +549,34 @@
      if (gpuInfo) {
        // Not using jstemplate here for blocklist status because we construct
        // href from data, which jstemplate can't seem to do.
@@ -702,7 +727,7 @@
        } else {
          sections.featureStatus.list.textContent = '';
          sections.problems.list.hidden = true;
-@@ -580,12 +607,12 @@
+@@ -578,12 +620,12 @@
        // <if expr="enable_vulkan">
        this.setTable_(
            sections.vulkanInfo,
@@ -718,7 +743,7 @@
        // </if>
        this.setTable_(sections.devicePerfInfo, gpuInfo.devicePerfInfo);
      } else {
-@@ -599,6 +626,9 @@
+@@ -597,6 +639,9 @@
      // Log messages
      sections.logMessages.list.textContent = '';
      browserBridge.logMessages.forEach(messageObj => {
@@ -728,7 +753,7 @@
        sections.logMessages.list.appendChild(
            createElem('li', `${messageObj.header}: ${messageObj.message}`));
      });
-@@ -641,7 +671,8 @@
+@@ -639,7 +684,8 @@
  
    private appendFeatureInfo_(
        featureInfo: FeatureStatus, featureStatusList: HTMLElement,
@@ -738,7 +763,7 @@
      // Feature map
      const featureLabelMap: Record<string, string> = {
        '2d_canvas': 'Canvas',
-@@ -699,24 +730,37 @@
+@@ -697,24 +743,37 @@
        'enabled_force_on': {'label': 'Force enabled', 'class': 'feature-green'},
      };
  
@@ -782,7 +807,7 @@
          createElem(
              'span',
              statusInfo ? {
-@@ -731,6 +775,76 @@
+@@ -729,6 +788,86 @@
        ]));
      }
  
@@ -827,24 +852,34 @@
 +        ]));
 +      }
 +
-+      vkCard.appendChild(createElem('div', {
-+        className: 'vk-card-title vk-card-title-spaced',
-+        textContent: 'Queues & Zero-Copy',
-+      }));
++      const groups = new Map<string, typeof vulkanDashboard.items>();
 +      for (const item of vulkanDashboard.items) {
-+        const itemLabel = item.sublabel ?
-+            createElem('span', {className: 'vk-label-group'}, [
-+              createElem('span', {textContent: item.label}),
-+              createElem('span', {
-+                className: 'vk-muted',
-+                textContent: item.sublabel,
-+              }),
-+            ]) :
-+            createElem('span', {textContent: item.label});
-+        vkCard.appendChild(createElem('div', {className: 'vk-row'}, [
-+          itemLabel,
-+          createElem('span', {textContent: item.value, className: item.cssClass}),
-+        ]));
++        const groupName = item.group ?? 'Queues & Zero-Copy';
++        const list = groups.get(groupName) ?? [];
++        list.push(item);
++        groups.set(groupName, list);
++      }
++      for (const [groupName, groupItems] of groups) {
++        vkCard.appendChild(createElem('div', {
++          className: 'vk-card-title vk-card-title-spaced',
++          textContent: groupName,
++        }));
++        for (const item of groupItems) {
++          const itemLabel = item.sublabel ?
++              createElem('span', {className: 'vk-label-group'}, [
++                createElem('span', {textContent: item.label}),
++                createElem('span', {
++                  className: 'vk-muted',
++                  textContent: item.sublabel,
++                }),
++              ]) :
++              createElem('span', {textContent: item.label});
++          vkCard.appendChild(createElem('div', {className: 'vk-row'}, [
++            itemLabel,
++            createElem(
++                'span', {textContent: item.value, className: item.cssClass}),
++          ]));
++        }
 +      }
 +
 +      const cards = createElem('div', {className: 'vk-cards'});
@@ -859,7 +894,7 @@
      // problems list
      this.updateSectionList_(
          problems, featureInfo.problems,
-@@ -886,6 +1003,55 @@
+@@ -886,6 +1025,55 @@
        dawnInfoList.appendChild(infoEl);
      }
    }
@@ -974,7 +1009,7 @@
 +    border-bottom: 1px solid rgba(128, 128, 128, 0.2);
 +  }
 +  .vk-card-title-spaced {
-+    margin-top: 12px;
++    margin-top: 16px;
 +  }
 +  .vk-card-title-cols {
 +    display: flex;
@@ -1023,34 +1058,11 @@
    /*
    This class is used to show text that is only available
    when the user copies text or downloads the report to a file.
-@@ -115,4 +214,5 @@
+@@ -115,6 +214,7 @@
  <style id="dynamic-style"></style>
  <div>
    <button id="download-to-file">Download Report to File</button>
 +  <button id="copy-vulcanium-report" style="margin-left: 8px;">Copy Vulcanium Bug Report</button>
  </div>
---- a/ui/ozone/platform/wayland/host/wayland_wp_color_manager.cc
-+++ b/ui/ozone/platform/wayland/host/wayland_wp_color_manager.cc
-@@ -459,6 +459,22 @@
- // static
- void WaylandWpColorManager::OnDone(void* data, wp_color_manager_v1* manager) {
-   auto* self = static_cast<WaylandWpColorManager*>(data);
-   self->ready_ = true;
-+  VLOG(1) << "WaylandWpColorManager: ready"
-+          << " (pq="
-+          << self->IsSupportedTransferFunction(
-+                 WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ)
-+          << ", hlg="
-+          << self->IsSupportedTransferFunction(
-+                 WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_HLG)
-+          << ", bt2020="
-+          << self->IsSupportedPrimaries(WP_COLOR_MANAGER_V1_PRIMARIES_BT2020)
-+          << ", mdcv="
-+          << self->IsSupportedFeature(
-+                 WP_COLOR_MANAGER_V1_FEATURE_SET_MASTERING_DISPLAY_PRIMARIES)
-+          << ", clli="
-+          << self->IsSupportedFeature(
-+                 WP_COLOR_MANAGER_V1_FEATURE_SET_LUMINANCES)
-+          << ")";
-   self->observers_.Notify(&Observer::OnColorManagerReady);
-   if (auto* output_manager = self->connection_->wayland_output_manager()) {
+ <div id="content">
+   <script type="not-js" id="used-only-by-test">GPU Info</script>
