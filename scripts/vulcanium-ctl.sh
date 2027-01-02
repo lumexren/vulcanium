@@ -18,6 +18,7 @@ Commands:
   sync-shared                            Populate build/shared/ once (Chromium, launcher, crubit, helium-dl-cache)
   prepare [variant|all]                  Stage, sync-shared, and run `makepkg -Co --noconfirm` (CoW reflink + patches)
   build [variant|all] [--incremental]    Sequential portable .pkg.tar.zst build (`-e`, or `-e -f` with --incremental)
+  verify [variant|all]                   Verify patch hunk integrity, .pkg.tar.zst contents, args.gn portability, and ldd
   dedup                                  Deduplicate identical source files across build/{shared,*} via Btrfs FIDEDUPERANGE
   test [--ganesh|--graphite|--both] [bin]
                                          Run 30-frame WebGPU + WebCodecs H.264 HW encode/decode test under Wayland
@@ -625,6 +626,148 @@ cmd_clean() {
   done
 }
 
+cmd_verify() {
+  local target="${1:-all}"
+  local fail=0
+
+  echo "==> [1/4] Checking patch series hunk integrity..."
+  if ! python3 - "$ROOT_DIR" <<'PY'
+import os, re, sys
+root = sys.argv[1]
+series = os.path.join(root, "patches", "series")
+hunk_re = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+ok = True
+count = 0
+with open(series, "r", encoding="utf-8") as f:
+    for raw in f:
+        rel = raw.strip()
+        if not rel or rel.startswith("#"):
+            continue
+        count += 1
+        path = os.path.join(root, "patches", rel)
+        if not os.path.isfile(path):
+            print(f"MISSING PATCH: {rel}")
+            ok = False
+            continue
+        lines = open(path, "r", encoding="utf-8").read().splitlines()
+        i = 0
+        while i < len(lines):
+            m = hunk_re.match(lines[i])
+            if m:
+                old_exp = int(m.group(2)) if m.group(2) is not None else 1
+                new_exp = int(m.group(4)) if m.group(4) is not None else 1
+                old_got = new_got = 0
+                j = i + 1
+                while j < len(lines):
+                    ln = lines[j]
+                    if ln.startswith("@@ ") or ln.startswith("--- ") or ln.startswith("+++ ") or ln.startswith("diff --git "):
+                        break
+                    if ln.startswith("+"):
+                        new_got += 1
+                    elif ln.startswith("-"):
+                        old_got += 1
+                    elif ln.startswith(" ") or ln == "":
+                        old_got += 1
+                        new_got += 1
+                    elif ln.startswith("\\"):
+                        pass
+                    else:
+                        break
+                    j += 1
+                if old_got != old_exp or new_got != new_exp:
+                    print(f"MISMATCH {rel}:{i+1}: header -{old_exp}/+{new_exp}, got -{old_got}/+{new_got}")
+                    ok = False
+                i = j
+            else:
+                i += 1
+if not ok:
+    sys.exit(1)
+print(f"    OK ({count} patches in patches/series)")
+PY
+  then
+    fail=1
+  fi
+
+  local v
+  while IFS= read -r v; do
+    local bdir="${BUILD_ROOT}/${v}"
+    echo "==> Verifying variant: ${v}"
+
+    # 2. Package archive sanity
+    local pkg
+    pkg="$(find "$bdir" -maxdepth 1 -type f -name "${v}-*.pkg.tar.zst" 2>/dev/null | sort -V | tail -n1 || true)"
+    if [[ -n "$pkg" ]]; then
+      echo "  [2/4] Package archive: $(basename "$pkg")"
+      local toc
+      toc="$(bsdtar -tf "$pkg" 2>/dev/null || true)"
+      local expected_cfg="etc/vulcanium/default-flags.conf"
+      [[ "$v" == "helcanium" ]] && expected_cfg="etc/helcanium/default-flags.conf"
+      for req in "usr/bin/vulcanium-diag" "$expected_cfg"; do
+        if [[ "$toc" != *"$req"* ]]; then
+          echo "    [FAIL] Missing $req in package archive" >&2
+          fail=1
+        fi
+      done
+      if ! printf '%s\n' "$toc" | grep -qE '^usr/share/applications/.*\.desktop$'; then
+        echo "    [FAIL] Missing .desktop file in package archive" >&2
+        fail=1
+      fi
+      if ! printf '%s\n' "$toc" | grep -qE '^usr/share/icons/hicolor/.*/apps/.*\.png$'; then
+        echo "    [FAIL] Missing hicolor PNG icon in package archive" >&2
+        fail=1
+      fi
+      echo "    OK (required files present)"
+    else
+      echo "  [2/4] Package archive: (none found in $bdir, skipping)"
+    fi
+
+    # 3. Portable build check (args.gn)
+    local src_tree
+    src_tree="$(find "${bdir}/src" -maxdepth 1 -type d -name 'chromium-*' 2>/dev/null | sort -V | tail -n1 || true)"
+    if [[ -n "$src_tree" && -f "${src_tree}/out/Release/args.gn" ]]; then
+      echo "  [3/4] Checking args.gn portability..."
+      if [[ "${VULCANIUM_PORTABLE:-1}" == "1" ]] && grep -q 'march=native' "${src_tree}/out/Release/args.gn"; then
+        echo "    [FAIL] args.gn contains march=native while VULCANIUM_PORTABLE=1" >&2
+        fail=1
+      else
+        echo "    OK (no march=native leak)"
+      fi
+    else
+      echo "  [3/4] Checking args.gn portability: (no out/Release/args.gn, skipping)"
+    fi
+
+    # 4. ldd check on built binary
+    local bin=""
+    if [[ -n "$src_tree" ]]; then
+      if [[ -x "${src_tree}/out/Release/helium" ]]; then
+        bin="${src_tree}/out/Release/helium"
+      elif [[ -x "${src_tree}/out/Release/chrome" ]]; then
+        bin="${src_tree}/out/Release/chrome"
+      fi
+    fi
+    if [[ -n "$bin" ]]; then
+      echo "  [4/4] Checking shared libraries (ldd $(basename "$bin"))..."
+      local missing
+      missing="$(ldd "$bin" 2>/dev/null | grep 'not found' || true)"
+      if [[ -n "$missing" ]]; then
+        echo "    [FAIL] Missing shared libraries:" >&2
+        printf '%s\n' "$missing" >&2
+        fail=1
+      else
+        echo "    OK (all shared libraries resolved)"
+      fi
+    else
+      echo "  [4/4] Checking shared libraries: (no built binary, skipping)"
+    fi
+  done < <(resolve_variants "$target")
+
+  if (( fail != 0 )); then
+    echo "==> VERIFY FAILED" >&2
+    exit 1
+  fi
+  echo "==> VERIFY PASSED"
+}
+
 cmd="${1:-}"
 if [[ -z "$cmd" || "$cmd" == "-h" || "$cmd" == "--help" ]]; then
   usage
@@ -637,6 +780,7 @@ case "$cmd" in
   sync-shared) cmd_sync_shared "$@" ;;
   prepare) cmd_prepare "$@" ;;
   build) cmd_build "$@" ;;
+  verify) cmd_verify "$@" ;;
   dedup) cmd_dedup "$@" ;;
   test) cmd_test "$@" ;;
   aur-sync) cmd_aur_sync "$@" ;;
