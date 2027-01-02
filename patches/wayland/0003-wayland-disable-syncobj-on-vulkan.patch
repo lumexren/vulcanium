@@ -1,6 +1,6 @@
 --- a/ui/ozone/platform/wayland/host/wayland_connection.cc
 +++ b/ui/ozone/platform/wayland/host/wayland_connection.cc
-@@ -9,14 +9,19 @@
+@@ -9,14 +9,20 @@
  #include <presentation-time-client-protocol.h>
  #include <xdg-shell-client-protocol.h>
  
@@ -16,11 +16,12 @@
  #include "base/functional/bind.h"
  #include "base/logging.h"
  #include "base/metrics/histogram_functions.h"
++#include "base/metrics/histogram_macros.h"
 +#include "base/strings/string_split.h"
  #include "base/strings/string_util.h"
  #include "base/system/sys_info.h"
  #include "base/trace_event/trace_event.h"
-@@ -98,6 +103,127 @@
+@@ -98,6 +104,127 @@
  constexpr uint32_t kMaxWpContentTypeVersion = 1;
  constexpr uint32_t kMaxFixesVersion = 2;
  
@@ -148,7 +149,21 @@
  int64_t ConvertTimespecToMicros(const struct timespec& ts) {
    // On 32-bit systems, the calculation cannot overflow int64_t.
    // 2**32 * 1000000 + 2**64 / 1000 < 2**63
-@@ -671,8 +797,45 @@
+@@ -633,5 +760,13 @@
+ void WaylandConnection::HandleGlobal(wl_registry* registry,
+                                      uint32_t name,
+                                      const char* interface,
+                                      uint32_t version) {
++  if (UNSAFE_TODO(strcmp(interface, "zwp_linux_dmabuf_v1")) == 0) {
++    UMA_HISTOGRAM_EXACT_LINEAR(
++        "Vulcanium.Wayland.DmabufVersion",
++        static_cast<int>(std::min<uint32_t>(version, 15u)), 16);
++  } else if (UNSAFE_TODO(strcmp(interface, "wp_tearing_control_manager_v1")) ==
++             0) {
++    UMA_HISTOGRAM_BOOLEAN("Vulcanium.Wayland.TearingControl", true);
++  }
+   auto factory_it = global_object_factories_.find(interface);
+@@ -671,8 +806,45 @@
    } else if (!linux_drm_syncobj_manager_ &&
               (UNSAFE_TODO(
                    strcmp(interface, "wp_linux_drm_syncobj_manager_v1")) == 0)) {

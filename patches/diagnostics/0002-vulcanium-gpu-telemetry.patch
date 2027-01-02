@@ -244,17 +244,18 @@
       FEATURE_VALUE_TYPE(features::kForceEnableWebGpuInterop)},
 --- a/chrome/browser/ui/startup/bad_flags_prompt.cc
 +++ b/chrome/browser/ui/startup/bad_flags_prompt.cc
-@@ -5,6 +5,9 @@
+@@ -5,6 +5,10 @@
  #include "chrome/browser/ui/startup/bad_flags_prompt.h"
  
  #include <algorithm>
++#include <cmath>
 +#include <cstdlib>
 +#include <memory>
 +#include <set>
  #include <string>
  #include <string_view>
  #include <variant>
-@@ -60,6 +63,34 @@
+@@ -60,6 +64,39 @@
  #include "ui/base/resource/scoped_startup_resource_bundle.h"
  #include "ui/gfx/native_ui_types.h"
  #include "ui/views/views_switches.h"
@@ -265,6 +266,9 @@
 +#include "base/json/json_writer.h"
 +#include "base/logging.h"
 +#include "base/memory/weak_ptr.h"
++#include "base/metrics/histogram_base.h"
++#include "base/metrics/histogram_samples.h"
++#include "base/metrics/statistics_recorder.h"
 +#include "base/strings/string_number_conversions.h"
 +#include "base/strings/string_util.h"
 +#include "base/strings/stringprintf.h"
@@ -286,10 +290,12 @@
 +#include "services/network/public/cpp/shared_url_loader_factory.h"
 +#include "services/network/public/cpp/simple_url_loader.h"
 +#include "services/network/public/mojom/url_response_head.mojom.h"
++#include "ui/display/display.h"
++#include "ui/display/screen.h"
  
  #if BUILDFLAG(IS_WIN)
  #include "services/webnn/webnn_switches.h"
-@@ -166,10 +197,6 @@
+@@ -166,10 +203,6 @@
      // updating components won't be performed until shutdown.
      switches::kDisableBestEffortTasks,
  
@@ -300,7 +306,7 @@
  #if BUILDFLAG(IS_WIN)
      // These flags allow loading libraries from specified paths, which may
      // compromise process integrity and security.
-@@ -309,9 +336,1013 @@
+@@ -309,9 +342,1080 @@
        /*auto_expire=*/false, /*should_animate=*/false);
  }
  
@@ -661,7 +667,7 @@
 +  const int gpu_count =
 +      std::min(16, static_cast<int>(1 + gpu_info.secondary_gpus.size()));
 +  const std::string dedup_key = base::JoinString(
-+      {"v5a", app_version, variant, gpu_vendor, gpu_device, driver_version,
++      {"v6a", app_version, variant, gpu_vendor, gpu_device, driver_version,
 +       vulkan_api, vulkan_driver, backend},
 +      "|");
 +  const base::FilePath cache_dir = GetVulcaniumDir("XDG_CACHE_HOME", ".cache");
@@ -809,6 +815,8 @@
 +          : (dmabuf_modifiers == "unsupported" ? "linear" : "unknown");
 +
 +  bool fractional_scaling = false;
++  int display_refresh_hz = 0;
++  bool hdr_active = false;
 +  if (const auto* cmd = base::CommandLine::ForCurrentProcess();
 +      cmd && cmd->HasSwitch("force-device-scale-factor")) {
 +    double sf = 1.0;
@@ -818,9 +826,68 @@
 +      fractional_scaling = (frac > 0.01 && frac < 0.99);
 +    }
 +  }
++  if (auto* screen = display::Screen::Get()) {
++    const display::Display primary = screen->GetPrimaryDisplay();
++    if (primary.is_valid()) {
++      const float hz = primary.display_frequency();
++      if (hz > 0.0f && hz < 1000.0f) {
++        display_refresh_hz = static_cast<int>(std::lround(hz));
++      }
++      hdr_active = primary.GetColorSpaces().SupportsHDR();
++      if (!fractional_scaling) {
++        const double sf = static_cast<double>(primary.device_scale_factor());
++        const double frac = sf - static_cast<int>(sf);
++        fractional_scaling = (frac > 0.01 && frac < 0.99);
++      }
++    }
++  }
++
++  auto read_hist_total = [](const char* name) -> int {
++    auto* h = base::StatisticsRecorder::FindHistogram(name);
++    if (!h) {
++      return 0;
++    }
++    auto samples = h->SnapshotSamples();
++    return samples ? static_cast<int>(
++                         std::clamp<int64_t>(samples->TotalCount(), 0, 100000))
++                   : 0;
++  };
++  auto read_hist_max_bucket = [](const char* name) -> int {
++    auto* h = base::StatisticsRecorder::FindHistogram(name);
++    if (!h) {
++      return 0;
++    }
++    auto samples = h->SnapshotSamples();
++    if (!samples) {
++      return 0;
++    }
++    int max_val = 0;
++    for (auto it = samples->Iterator(); !it->Done(); it->Next()) {
++      base::HistogramBase::Sample32 min = 0;
++      base::HistogramBase::Count32 count = 0;
++      it->Get(&min, nullptr, &count);
++      if (count > 0 && min > max_val) {
++        max_val = min;
++      }
++    }
++    return std::clamp(max_val, 0, 20);
++  };
++
++  const int hw_decode_sessions =
++      read_hist_total("Vulcanium.Video.HwDecodeSession");
++  const int hw_encode_sessions =
++      read_hist_total("Vulcanium.Video.HwEncodeSession");
++  const int decode_fallback_count =
++      read_hist_total("Vulcanium.Video.DecodeFallback");
++  const int encode_fallback_count =
++      read_hist_total("Vulcanium.Video.EncodeFallback");
++  const bool wayland_tearing_control =
++      read_hist_total("Vulcanium.Wayland.TearingControl") > 0;
++  const int wayland_dmabuf_version =
++      read_hist_max_bucket("Vulcanium.Wayland.DmabufVersion");
 +
 +  base::DictValue payload;
-+  payload.Set("schema_version", 5);
++  payload.Set("schema_version", 6);
 +  payload.Set("app_version", app_version);
 +  payload.Set("variant", variant);
 +  payload.Set("gpu_vendor", gpu_vendor);
@@ -835,6 +902,10 @@
 +  payload.Set("backend", backend);
 +  payload.Set("angle_backend", angle_backend);
 +  payload.Set("fractional_scaling", fractional_scaling);
++  payload.Set("display_refresh_hz", display_refresh_hz);
++  payload.Set("hdr_active", hdr_active);
++  payload.Set("wayland_tearing_control", wayland_tearing_control);
++  payload.Set("wayland_dmabuf_version", wayland_dmabuf_version);
 +  payload.Set("webgpu_status", webgpu_status);
 +  payload.Set("software_fallback", software_fallback);
 +  payload.Set("decode_10bit", decode_10bit);
@@ -852,8 +923,10 @@
 +  payload.Set("video_decoder_active", video_decoder_active);
 +  payload.Set("video_decode_reason", video_decode_reason);
 +  payload.Set("video_encode_reason", video_encode_reason);
-+  payload.Set("decode_fallback_count", 0);
-+  payload.Set("encode_fallback_count", 0);
++  payload.Set("hw_decode_sessions", hw_decode_sessions);
++  payload.Set("hw_encode_sessions", hw_encode_sessions);
++  payload.Set("decode_fallback_count", decode_fallback_count);
++  payload.Set("encode_fallback_count", encode_fallback_count);
 +  payload.Set("gpu_crash_count", 0);
 +
 +  const char* env_url = std::getenv("VULCANIUM_TELEMETRY_URL");
@@ -893,7 +966,7 @@
 +  challenge_req->load_flags =
 +      net::LOAD_DO_NOT_SAVE_COOKIES | net::LOAD_DISABLE_CACHE;
 +  challenge_req->headers.SetHeader("X-Vulcanium-Client",
-+                                   "vulcanium-telemetry/5");
++                                   "vulcanium-telemetry/6");
 +
 +  constexpr net::NetworkTrafficAnnotationTag kTrafficAnnotation =
 +      net::DefineNetworkTrafficAnnotation("vulcanium_gpu_telemetry",
@@ -1015,7 +1088,7 @@
 +                      request->load_flags = net::LOAD_DO_NOT_SAVE_COOKIES |
 +                                            net::LOAD_DISABLE_CACHE;
 +                      request->headers.SetHeader("X-Vulcanium-Client",
-+                                                 "vulcanium-telemetry/5");
++                                                 "vulcanium-telemetry/6");
 +                      request->headers.SetHeader("X-Vulcanium-Nonce",
 +                                                 proof->nonce);
 +                      request->headers.SetHeader("X-Vulcanium-Ts", proof->ts);

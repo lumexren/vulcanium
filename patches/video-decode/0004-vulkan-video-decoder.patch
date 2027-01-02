@@ -191,7 +191,7 @@
 +#endif  // MEDIA_GPU_VULKAN_VULKAN_VIDEO_DECODER_H_
 --- /dev/null
 +++ b/media/gpu/vulkan/vulkan_video_decoder.cc
-@@ -0,0 +1,2896 @@
+@@ -0,0 +1,2901 @@
 +// Copyright 2026 The Vulcanium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -221,6 +221,7 @@
 +#include "base/memory/ptr_util.h"
 +#include "base/memory/ref_counted.h"
 +#include "base/memory/ref_counted_delete_on_sequence.h"
++#include "base/metrics/histogram_macros.h"
 +#include "base/no_destructor.h"
 +#include "base/numerics/safe_conversions.h"
 +#include "base/posix/eintr_wrapper.h"
@@ -2858,6 +2859,8 @@
 +                      /*dmabuf_zero_copy=*/true);
 +                  if (!logged_decode_path_) {
 +                    logged_decode_path_ = true;
++                    UMA_HISTOGRAM_BOOLEAN("Vulcanium.Video.HwDecodeSession",
++                                          true);
 +                    if (media_log_) {
 +                      MEDIA_LOG(INFO, media_log_)
 +                          << "VulkanVideoDecoder active path: DMA-BUF zero-copy"
@@ -2884,6 +2887,7 @@
 +          /*dmabuf_zero_copy=*/true);
 +      if (!logged_decode_path_) {
 +        logged_decode_path_ = true;
++        UMA_HISTOGRAM_BOOLEAN("Vulcanium.Video.HwDecodeSession", true);
 +        if (media_log_) {
 +          MEDIA_LOG(INFO, media_log_)
 +              << "VulkanVideoDecoder active path: DMA-BUF zero-copy"
@@ -2983,6 +2987,7 @@
 +      /*dmabuf_zero_copy=*/false);
 +  if (!logged_decode_path_) {
 +    logged_decode_path_ = true;
++    UMA_HISTOGRAM_BOOLEAN("Vulcanium.Video.DecodeFallback", true);
 +    if (media_log_) {
 +      MEDIA_LOG(INFO, media_log_)
 +          << "VulkanVideoDecoder active path: CPU fallback";

@@ -276,7 +276,7 @@
 +#endif  // MEDIA_GPU_VULKAN_VULKAN_VIDEO_ENCODE_ACCELERATOR_H_
 --- /dev/null
 +++ b/media/gpu/vulkan/vulkan_video_encode_accelerator.cc
-@@ -0,0 +1,4018 @@
+@@ -0,0 +1,4021 @@
 +// Copyright 2026 The Vulcanium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -300,6 +300,7 @@
 +#include "base/files/scoped_file.h"
 +#include "base/functional/bind.h"
 +#include "base/logging.h"
++#include "base/metrics/histogram_macros.h"
 +#include "base/numerics/safe_conversions.h"
 +#include "base/posix/eintr_wrapper.h"
 +#include "base/task/sequenced_task_runner.h"
@@ -3036,6 +3037,7 @@
 +
 +  if (!ConfigureEncoder(config)) {
 +    ReleaseResources();
++    UMA_HISTOGRAM_BOOLEAN("Vulcanium.Video.EncodeFallback", true);
 +    return EncoderStatus::Codes::kEncoderInitializationError;
 +  }
 +
@@ -3068,6 +3070,7 @@
 +
 +  client_->RequireBitstreamBuffers(/*input_count=*/4, input_visible_size_,
 +                                   output_buffer_size_);
++  UMA_HISTOGRAM_BOOLEAN("Vulcanium.Video.HwEncodeSession", true);
 +  return EncoderStatus::Codes::kOk;
 +}
 +
