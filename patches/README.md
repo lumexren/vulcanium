@@ -20,7 +20,7 @@ All `.patch` files are applied in the order listed in `patches/series` against C
 - Enables Vulkan on Wayland (`0001`), tiled-first implicit GBM modifier fallback before `DRM_FORMAT_MOD_LINEAR` (`0002`), automatic `wp_linux_drm_syncobj_manager_v1` gating on NVIDIA `<570` + Vulkan (`0003`), and tiled-first Vulkan DMA-BUF pixmap fallback (`0004`).
 
 ### 5. `diagnostics/`
-- `chrome://gpu` Vulkan Video status dashboard and Wayland HDR readiness logging (`0001`).
+- `chrome://gpu` Vulkan Video status dashboard, active GPU / decode fallback reason summary, and Wayland HDR readiness logging (`0001`).
 - Flag-controlled, default-ON anonymous GPU/driver/Vulkan telemetry (`kVulcaniumTelemetry`, `0002`) with UI-thread-safe `ThreadPool` I/O and cached Linux environment detection.
 
 ### 6. `video-decode/`
@@ -31,4 +31,4 @@ All `.patch` files are applied in the order listed in `patches/series` against C
 ### 7. `video-encode/`
 - FFmpeg Vulkan encode config with dynamic rate/framerate control (`0001`).
 - Precompiled GLSL 450 SPIR-V compute shaders (`vulkan_video_encode_shaders.h`, `0002`): RGBA/RGB→NV12/P010 and YUV bilinear scaling shaders.
-- `VulkanVideoEncodeAccelerator` (`0003`): async 4-slot DMA-BUF copy/compute ring (`CopyDmabufToVkFrame`, `ScaleYuvDmabufToVkFrame`, `ConvertRgbDmabufToVkFrame`), shared `EnsureComputePipelineImpl` / `GetOrCreateDstViews` helpers, `Mailbox` + DMA-BUF inode import caching, `shm_mapping_cache_`, pipeline preservation across resizes, HDR metadata, and CPU fallback.
+- `VulkanVideoEncodeAccelerator` (`0003`): async 4-slot DMA-BUF copy/compute ring (`CopyDmabufToVkFrame`, `ScaleYuvDmabufToVkFrame`, `ConvertRgbDmabufToVkFrame`), `L1T1`/`L1T2`/`L1T3` temporal SVC profile advertisement, shared `EnsureComputePipelineImpl` / `GetOrCreateDstViews` helpers, `Mailbox` + DMA-BUF inode import caching, `shm_mapping_cache_`, pipeline preservation across resizes, HDR metadata, and CPU fallback.
