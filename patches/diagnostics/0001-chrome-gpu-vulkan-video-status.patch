@@ -35,7 +35,7 @@
  export class VulkanInfo {
    private vulkanInfo_: Record<string, unknown>;
  
-@@ -86,5 +114,540 @@
+@@ -86,5 +114,570 @@
      return result;
    }
  
@@ -563,6 +563,36 @@
 +        cssClass: hdrReady ? 'feature-green' : 'feature-yellow',
 +      });
 +    }
++
++    const decSupported = Object.values(decCaps).some((c) => c.supported);
++    const decCpuActive =
++        telemetryLine ? Number(/dec_cpu=(\d+)/.exec(telemetryLine)?.[1] ?? 0) : 0;
++    const decFeatureStatus = featureStatus?.['video_decode'] ?? '';
++    let fallbackReason = 'Hardware Active';
++    let fallbackClass = 'feature-green';
++    if (decQfs.length === 0) {
++      fallbackReason = 'No Video Decode Queue';
++      fallbackClass = 'feature-red';
++    } else if (decFeatureStatus.startsWith('disabled') ||
++               decFeatureStatus.startsWith('unavailable')) {
++      fallbackReason = 'Disabled by Flag / Blocklist';
++      fallbackClass = 'feature-yellow';
++    } else if (!decSupported) {
++      fallbackReason = 'Driver Unsupported';
++      fallbackClass = 'feature-red';
++    } else if (decCpuActive > 0) {
++      fallbackReason = `CPU Fallback (${decCpuActive} frame${decCpuActive === 1 ? '' : 's'})`;
++      fallbackClass = 'feature-yellow';
++    }
++    const gpuCountLabel = devices.length > 1 ?
++        `${devices.length} GPUs detected · active: ${deviceName}` :
++        deviceName;
++    items.push({
++      label: 'Video Decode Reason',
++      sublabel: gpuCountLabel,
++      value: fallbackReason,
++      cssClass: fallbackClass,
++    });
 +
 +    return {
 +      device: deviceName,
