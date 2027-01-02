@@ -269,7 +269,7 @@
  
  #if BUILDFLAG(IS_WIN)
  #include "services/webnn/webnn_switches.h"
-@@ -295,9 +321,669 @@
+@@ -295,9 +321,755 @@
        /*auto_expire=*/false, /*should_animate=*/false);
  }
  
@@ -510,11 +510,72 @@
 +          : (gpu_info.vulkan_info.has_value() ? "GaneshVulkan" : "OpenGL");
 +
 +  std::string vulkan_api;
++  std::string vulkan_driver;
 +  std::string dmabuf_modifiers = "unknown";
 +  if (gpu_info.vulkan_info.has_value()) {
 +    uint32_t ver = 0;
-+    if (!gpu_info.vulkan_info->physical_devices.empty()) {
-+      ver = gpu_info.vulkan_info->physical_devices[0].properties.apiVersion;
++    const gpu::VulkanPhysicalDeviceInfo* matched_pd = nullptr;
++    for (const auto& pd : gpu_info.vulkan_info->physical_devices) {
++      if (pd.properties.vendorID == active.vendor_id &&
++          pd.properties.deviceID == active.device_id) {
++        matched_pd = &pd;
++        break;
++      }
++    }
++    if (!matched_pd && !gpu_info.vulkan_info->physical_devices.empty()) {
++      matched_pd = &gpu_info.vulkan_info->physical_devices[0];
++    }
++    if (matched_pd) {
++      ver = matched_pd->properties.apiVersion;
++      const VkDriverId drv_id = matched_pd->driver_properties.driverID;
++      const std::string drv_name =
++          base::ToLowerASCII(matched_pd->driver_properties.driverName);
++      switch (drv_id) {
++        case VK_DRIVER_ID_MESA_RADV:
++          vulkan_driver = "radv";
++          break;
++        case VK_DRIVER_ID_AMD_OPEN_SOURCE:
++        case VK_DRIVER_ID_AMD_PROPRIETARY:
++          vulkan_driver = "amdvlk";
++          break;
++        case VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA:
++          vulkan_driver =
++              drv_name.find("hasvk") != std::string::npos ? "hasvk" : "anv";
++          break;
++        case VK_DRIVER_ID_NVIDIA_PROPRIETARY:
++          vulkan_driver = "nvidia";
++          break;
++#ifdef VK_DRIVER_ID_MESA_NVK
++        case VK_DRIVER_ID_MESA_NVK:
++          vulkan_driver = "nvk";
++          break;
++#endif
++        case VK_DRIVER_ID_MESA_LLVMPIPE:
++          vulkan_driver = "llvmpipe";
++          break;
++        default:
++          break;
++      }
++      if (vulkan_driver.empty() && !drv_name.empty()) {
++        if (drv_name.find("radv") != std::string::npos) {
++          vulkan_driver = "radv";
++        } else if (drv_name.find("amdvlk") != std::string::npos) {
++          vulkan_driver = "amdvlk";
++        } else if (drv_name.find("hasvk") != std::string::npos) {
++          vulkan_driver = "hasvk";
++        } else if (drv_name.find("anv") != std::string::npos ||
++                   drv_name.find("intel") != std::string::npos) {
++          vulkan_driver = "anv";
++        } else if (drv_name.find("nvk") != std::string::npos) {
++          vulkan_driver = "nvk";
++        } else if (drv_name.find("nvidia") != std::string::npos) {
++          vulkan_driver = "nvidia";
++        } else if (drv_name.find("llvmpipe") != std::string::npos) {
++          vulkan_driver = "llvmpipe";
++        } else {
++          vulkan_driver = "other";
++        }
++      }
 +    }
 +    if (ver == 0) {
 +      ver = gpu_info.vulkan_info->api_version;
@@ -542,9 +603,11 @@
 +    }
 +  }
 +
++  const int gpu_count =
++      std::min(16, static_cast<int>(1 + gpu_info.secondary_gpus.size()));
 +  const std::string dedup_key = base::JoinString(
-+      {"v3a", app_version, variant, gpu_vendor, gpu_device, driver_version,
-+       vulkan_api, backend},
++      {"v4a", app_version, variant, gpu_vendor, gpu_device, driver_version,
++       vulkan_api, vulkan_driver, backend},
 +      "|");
 +  const base::FilePath cache_dir = GetVulcaniumDir("XDG_CACHE_HOME", ".cache");
 +  const base::FilePath last_sent_path = cache_dir.Append("telemetry_last_sent");
@@ -572,8 +635,8 @@
 +      encode_10bit = true;
 +    }
 +  }
-+  if ((dec_codecs.empty() || enc_codecs.empty()) &&
-+      gpu_info.vulkan_info.has_value()) {
++  bool has_vk_decode_queue = false;
++  if (gpu_info.vulkan_info.has_value()) {
 +    for (const auto& pd : gpu_info.vulkan_info->physical_devices) {
 +      auto has_ext = [&](std::string_view name) {
 +        for (const auto& ext : pd.extensions) {
@@ -583,7 +646,11 @@
 +        }
 +        return false;
 +      };
-+      if (dec_codecs.empty() && has_ext("VK_KHR_video_decode_queue")) {
++      const bool pd_has_dec_q = has_ext("VK_KHR_video_decode_queue");
++      if (pd_has_dec_q) {
++        has_vk_decode_queue = true;
++      }
++      if (dec_codecs.empty() && pd_has_dec_q) {
 +        if (has_ext("VK_KHR_video_decode_h264")) {
 +          dec_codecs.insert("H264");
 +        }
@@ -626,9 +693,25 @@
 +
 +  const std::string video_decoder_active =
 +      software_fallback ? "software" : (!dec_codecs.empty() ? "vulkan" : "none");
++  std::string video_decode_reason;
++  if (!dec_codecs.empty()) {
++    video_decode_reason = "ok";
++  } else if (software_fallback) {
++    video_decode_reason = "software_fallback";
++  } else if (!gpu_info.vulkan_info.has_value()) {
++    video_decode_reason = "no_vulkan";
++  } else if (gpu_mgr->GetFeatureStatus(
++                 gpu::GPU_FEATURE_TYPE_ACCELERATED_VIDEO_DECODE) !=
++             gpu::kGpuFeatureStatusEnabled) {
++    video_decode_reason = "disabled_by_flag";
++  } else if (!has_vk_decode_queue) {
++    video_decode_reason = "no_video_queue";
++  } else {
++    video_decode_reason = "driver_unsupported";
++  }
 +
 +  base::DictValue payload;
-+  payload.Set("schema_version", 3);
++  payload.Set("schema_version", 4);
 +  payload.Set("app_version", app_version);
 +  payload.Set("variant", variant);
 +  payload.Set("gpu_vendor", gpu_vendor);
@@ -639,6 +722,8 @@
 +  payload.Set("driver_vendor", driver_vendor);
 +  payload.Set("driver_version", driver_version);
 +  payload.Set("vulkan_api", vulkan_api);
++  payload.Set("vulkan_driver", vulkan_driver);
++  payload.Set("gpu_count", gpu_count);
 +  payload.Set("backend", backend);
 +  payload.Set("webgpu_status", webgpu_status);
 +  payload.Set("software_fallback", software_fallback);
@@ -654,6 +739,7 @@
 +                  std::vector<std::string>(enc_codecs.begin(), enc_codecs.end()),
 +                  ","));
 +  payload.Set("video_decoder_active", video_decoder_active);
++  payload.Set("video_decode_reason", video_decode_reason);
 +  payload.Set("decode_fallback_count", 0);
 +  payload.Set("gpu_crash_count", 0);
 +
@@ -723,7 +809,7 @@
 +            challenge_req->load_flags =
 +                net::LOAD_DO_NOT_SAVE_COOKIES | net::LOAD_DISABLE_CACHE;
 +            challenge_req->headers.SetHeader("X-Vulcanium-Client",
-+                                             "vulcanium-telemetry/3");
++                                             "vulcanium-telemetry/4");
 +
 +            constexpr net::NetworkTrafficAnnotationTag kTrafficAnnotation =
 +                net::DefineNetworkTrafficAnnotation("vulcanium_gpu_telemetry",
@@ -819,7 +905,7 @@
 +                                    net::LOAD_DISABLE_CACHE;
 +                                request->headers.SetHeader(
 +                                    "X-Vulcanium-Client",
-+                                    "vulcanium-telemetry/3");
++                                    "vulcanium-telemetry/4");
 +                                request->headers.SetHeader(
 +                                    "X-Vulcanium-Nonce", proof->nonce);
 +                                request->headers.SetHeader(
