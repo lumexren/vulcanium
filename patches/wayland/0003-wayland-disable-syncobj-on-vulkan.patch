@@ -20,7 +20,7 @@
  #include "base/strings/string_util.h"
  #include "base/system/sys_info.h"
  #include "base/trace_event/trace_event.h"
-@@ -98,6 +103,106 @@
+@@ -98,6 +103,127 @@
  constexpr uint32_t kMaxWpContentTypeVersion = 1;
  constexpr uint32_t kMaxFixesVersion = 2;
  
@@ -124,24 +124,47 @@
 +  return false;
 +}
 +
++bool IsSkiaGraphiteRequested(const base::CommandLine* cmd) {
++  if (cmd && cmd->HasSwitch("enable-skia-graphite")) {
++    return true;
++  }
++  if (const auto* fl = base::FeatureList::GetInstance()) {
++    return fl->IsFeatureOverriddenFromCommandLine(
++        "SkiaGraphite", base::FeatureList::OVERRIDE_ENABLE_FEATURE);
++  }
++  if (cmd) {
++    for (std::string_view tok : base::SplitStringPiece(
++             cmd->GetSwitchValueASCII("enable-features"), ",",
++             base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
++      std::string_view feat_name = tok.substr(0, tok.find_first_of(":<"));
++      if (feat_name == "SkiaGraphite") {
++        return true;
++      }
++    }
++  }
++  return false;
++}
++
  int64_t ConvertTimespecToMicros(const struct timespec& ts) {
    // On 32-bit systems, the calculation cannot overflow int64_t.
    // 2**32 * 1000000 + 2**64 / 1000 < 2**63
-@@ -671,8 +776,40 @@
+@@ -671,8 +797,45 @@
    } else if (!linux_drm_syncobj_manager_ &&
               (UNSAFE_TODO(
                    strcmp(interface, "wp_linux_drm_syncobj_manager_v1")) == 0)) {
 -    if (enable_linux_drm_syncobj_for_testing_ ||
 -        MinSupportedKernelForLinuxDrmSyncobj()) {
 +    // Disable wp_linux_drm_syncobj_manager_v1 by default on NVIDIA < 570 +
-+    // Vulkan, as older NVIDIA SYNC_FD -> drm_syncobj timeline import can leave
-+    // KWin/Mutter waiting on acquire points and rendering a transparent window.
++    // Vulkan or NVIDIA + SkiaGraphite (Dawn SharedFenceSyncFD -> drm_syncobj
++    // timeline handoff can leave KWin/Mutter rendering blank or corrupted
++    // frames).
 +    const auto* cmd = base::CommandLine::ForCurrentProcess();
 +    const bool has_enable_switch =
 +        cmd && cmd->HasSwitch("enable-wayland-drm-syncobj");
 +    const bool has_disable_switch =
 +        cmd && cmd->HasSwitch("disable-wayland-drm-syncobj");
 +    const bool vulkan_requested = IsVulkanRequested(cmd);
++    const bool graphite_requested = IsSkiaGraphiteRequested(cmd);
 +    bool is_nvidia = false;
 +    int nv_major = 0;
 +    bool allow_syncobj = false;
@@ -155,17 +178,20 @@
 +        is_nvidia = HasNvidiaDrmRenderNode();
 +        nv_major = is_nvidia ? GetNvidiaDriverMajorVersion() : 0;
 +      }
-+      const bool old_nvidia_vulkan =
-+          vulkan_requested && is_nvidia && nv_major < 570;
++      const bool unsafe_nvidia_vulkan =
++          vulkan_requested && is_nvidia &&
++          (nv_major < 570 || graphite_requested);
 +      allow_syncobj = (enable_linux_drm_syncobj_for_testing_ ||
-+                       !old_nvidia_vulkan) &&
++                       !unsafe_nvidia_vulkan) &&
 +                      (enable_linux_drm_syncobj_for_testing_ ||
 +                       MinSupportedKernelForLinuxDrmSyncobj());
 +    }
 +    VLOG(1) << "WaylandConnection: wp_linux_drm_syncobj_manager_v1 "
 +            << (allow_syncobj ? "enabled" : "disabled")
-+            << " (vulkan=" << vulkan_requested << ", nvidia=" << is_nvidia
-+            << ", nvidia_major=" << nv_major << ")";
++            << " (vulkan=" << vulkan_requested
++            << ", graphite=" << graphite_requested
++            << ", nvidia=" << is_nvidia << ", nvidia_major=" << nv_major
++            << ")";
 +    if (allow_syncobj) {
        linux_drm_syncobj_manager_ = wl::Bind<wp_linux_drm_syncobj_manager_v1>(
            registry, name, std::min(version, kMaxLinuxDrmSyncobjVersion));

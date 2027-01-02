@@ -17,7 +17,7 @@ All `.patch` files are applied in the order listed in `patches/series` against C
 - Enables zero-copy WebGPU `importExternalTexture(video)` for `NV12` and `P010` via `SHARED_IMAGE_USAGE_WEBGPU_READ` and `OzoneImageBackingFactory` (`0004`).
 
 ### 4. `wayland/`
-- Enables Vulkan on Wayland (`0001`), tiled-first implicit GBM modifier fallback before `DRM_FORMAT_MOD_LINEAR` (`0002`), automatic `wp_linux_drm_syncobj_manager_v1` gating on NVIDIA `<570` + Vulkan (`0003`), and tiled-first Vulkan DMA-BUF pixmap fallback (`0004`).
+- Enables Vulkan on Wayland (`0001`), tiled-first implicit GBM modifier fallback before `DRM_FORMAT_MOD_LINEAR` (`0002`), automatic `wp_linux_drm_syncobj_manager_v1` gating on NVIDIA `<570` + Vulkan and NVIDIA + SkiaGraphite (`0003`), and tiled-first Vulkan DMA-BUF pixmap fallback (`0004`).
 
 ### 5. `diagnostics/`
 - `chrome://gpu` Vulkan Video status dashboard, active GPU / decode fallback reason summary, and Wayland HDR readiness logging (`0001`).
