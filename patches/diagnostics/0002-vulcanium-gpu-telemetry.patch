@@ -1342,7 +1342,7 @@
 +                          base::Unretained(this)));
 +#endif
  #if BUILDFLAG(IS_CHROMEOS)
-@@ -983,4 +1006,104 @@
+@@ -983,4 +1006,112 @@
  }
  #endif  // BUILDFLAG(IS_CHROMEOS)
  
@@ -1367,7 +1367,11 @@
 +  AllowJavascript();
 +  const std::string& callback_id = args[0].GetString();
 +  if (!base::FeatureList::IsEnabled(features::kVulcaniumTelemetry)) {
-+    ResolveJavascriptCallback(base::Value(callback_id), base::Value(false));
++    base::DictValue state;
++    state.Set("available", false);
++    state.Set("enabled", false);
++    ResolveJavascriptCallback(base::Value(callback_id),
++                              base::Value(std::move(state)));
 +    return;
 +  }
 +  const base::FilePath disabled_path =
@@ -1382,7 +1386,11 @@
 +
 +void AboutHandler::OnGotVulcaniumTelemetryEnabled(std::string callback_id,
 +                                                   bool enabled) {
-+  ResolveJavascriptCallback(base::Value(callback_id), base::Value(enabled));
++  base::DictValue state;
++  state.Set("available", true);
++  state.Set("enabled", enabled);
++  ResolveJavascriptCallback(base::Value(callback_id),
++                            base::Value(std::move(state)));
 +}
 +
 +void AboutHandler::HandleSetVulcaniumTelemetryEnabled(
@@ -1459,26 +1467,28 @@
 +
  /**
   * Enumeration of all possible update statuses. The string literals must match
-@@ -58,4 +62,11 @@
+@@ -58,4 +62,12 @@
    /** Opens the help page. */
    openHelpPage(): void;
  
 +  // <if expr="is_linux">
-+  getVulcaniumTelemetryEnabled(): Promise<boolean>;
++  getVulcaniumTelemetryEnabled():
++      Promise<{available: boolean, enabled: boolean}>;
 +  setVulcaniumTelemetryEnabled(enabled: boolean): void;
 +  getVulcaniumTelemetryPreview(): Promise<string>;
 +  sendVulcaniumTelemetryNow(): Promise<{ok: boolean, message: string}>;
 +  // </if>
 +
    // <if expr="_google_chrome">
-@@ -94,5 +105,24 @@
+@@ -94,5 +106,25 @@
    openHelpPage() {
      chrome.send('openHelpPage');
    }
 +
 +  // <if expr="is_linux">
 +  getVulcaniumTelemetryEnabled() {
-+    return sendWithPromise<boolean>('getVulcaniumTelemetryEnabled');
++    return sendWithPromise<{available: boolean, enabled: boolean}>(
++        'getVulcaniumTelemetryEnabled');
 +  }
 +
 +  setVulcaniumTelemetryEnabled(enabled: boolean) {
@@ -1508,12 +1518,13 @@
 +// </if>
  
  import {PrefServiceObserverMixinLit} from '/shared/settings/prefs2/pref_service_observer_mixin_lit.js';
-@@ -95,6 +99,15 @@
+@@ -95,6 +99,16 @@
        // <if expr="_google_chrome">
        feedbackAllowedPref_: {type: Object},
        // </if>
 +
 +      // <if expr="is_linux">
++      vulcaniumTelemetryAvailable_: {type: Boolean},
 +      vulcaniumTelemetryEnabled_: {type: Boolean},
 +      vulcaniumTelemetryDialogOpen_: {type: Boolean},
 +      vulcaniumTelemetryPreviewJson_: {type: String},
@@ -1524,11 +1535,12 @@
      };
    }
  
-@@ -132,6 +145,15 @@
+@@ -132,6 +146,16 @@
        chrome.settingsPrivate.PrefObject<boolean>|undefined;
    // </if>
  
 +  // <if expr="is_linux">
++  protected accessor vulcaniumTelemetryAvailable_: boolean = false;
 +  protected accessor vulcaniumTelemetryEnabled_: boolean = true;
 +  protected accessor vulcaniumTelemetryDialogOpen_: boolean = false;
 +  protected accessor vulcaniumTelemetryPreviewJson_: string = '';
@@ -1540,19 +1552,20 @@
    private aboutBrowserProxy_: AboutPageBrowserProxy =
        AboutPageBrowserProxyImpl.getInstance();
  
-@@ -148,5 +168,11 @@
+@@ -148,5 +170,12 @@
      // <if expr="_google_chrome">
      this.mirrorPref('feedback_allowed', 'feedbackAllowedPref_');
      // </if>
 +
 +    // <if expr="is_linux">
-+    this.aboutBrowserProxy_.getVulcaniumTelemetryEnabled().then(enabled => {
-+      this.vulcaniumTelemetryEnabled_ = enabled;
++    this.aboutBrowserProxy_.getVulcaniumTelemetryEnabled().then(state => {
++      this.vulcaniumTelemetryAvailable_ = state.available;
++      this.vulcaniumTelemetryEnabled_ = state.enabled;
 +    });
 +    // </if>
    }
  
-@@ -349,4 +377,48 @@
+@@ -349,4 +380,48 @@
    }
    // </if>
  
@@ -1603,8 +1616,9 @@
    // <if expr="not is_chromeos">
 --- a/chrome/browser/resources/settings/about_page/about_page_action_rows.html.ts
 +++ b/chrome/browser/resources/settings/about_page/about_page_action_rows.html.ts
-@@ -36,4 +36,83 @@
+@@ -36,4 +36,85 @@
 +<if expr="is_linux">
++${this.vulcaniumTelemetryAvailable_ ? html`
 +  <div class="cr-row two-line hr" id="vulcaniumTelemetryRow">
 +    <div class="flex cr-padded-text">
 +      <div>Vulcanium Telemetry</div>
@@ -1682,6 +1696,7 @@
 +      </div>
 +    </cr-dialog>
 +  ` : ''}
++` : ''}
 +</if>
  <if expr="_google_chrome">
  ${this.shouldShowReportIssue_() ? html`
