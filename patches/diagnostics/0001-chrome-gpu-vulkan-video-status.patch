@@ -36,7 +36,7 @@
  export class VulkanInfo {
    private vulkanInfo_: Record<string, unknown>;
  
-@@ -86,6 +115,577 @@
+@@ -86,6 +115,585 @@
      return result;
    }
  
@@ -516,9 +516,17 @@
 +        group: 'Video Pipeline',
 +        label: 'Vulkan Video Telemetry',
 +        sublabel: sublabelParts.join(' · ') || undefined,
-+        value: `Dec: ${decActive} · Enc: ${encActive}`,
++        value: `Dec: ${decActive}/32 · Enc: ${encActive}`,
 +        cssClass: (decCpu > 0 || encCpu > 0) ? 'feature-yellow' :
 +                                               'feature-green',
++      });
++    } else {
++      items.push({
++        group: 'Video Pipeline',
++        label: 'Vulkan Video Telemetry',
++        sublabel: 'No active decode/encode sessions yet',
++        value: 'Idle (0/32)',
++        cssClass: 'feature-green',
 +      });
 +    }
 +
@@ -894,7 +902,7 @@
      // problems list
      this.updateSectionList_(
          problems, featureInfo.problems,
-@@ -886,6 +1025,55 @@
+@@ -886,6 +1025,62 @@
        dawnInfoList.appendChild(infoEl);
      }
    }
@@ -938,14 +946,21 @@
 +                 env['compositor']].filter(Boolean)
 +                    .join(' / ') ||
 +        'linux';
-+    return [
++    const lines = [
 +      '### Vulcanium Hardware Report',
 +      `- **GPU & Driver:** ${gpuName} (${driver}, Vulkan ${vkVer})`,
-+      `- **Render & Wayland:** ${backend} | WebGPU: ${webgpu} | Explicit Sync: ${getItem('Wayland Explicit Sync')} | HDR: ${getItem('Wayland Color Management')} | DMA-BUF Modifiers: ${getItem('DMA-BUF Modifiers')}`,
-+      `- **Vulkan Video Decode:** ${decCodecs.length ? decCodecs.join(', ') : 'None'}`,
++      `- **VRAM:** ${vulkanDashboard?.vramTotal || 'unknown'}`,
++      `- **Render & Wayland:** ${backend} | WebGPU: ${webgpu} | Explicit Sync: ${getItem('Wayland Explicit Sync')} | HDR: ${getItem('Wayland Color Management')} | DMA-BUF Modifiers: ${getItem('DMA-BUF & Modifiers')}`,
++      `- **Vulkan Video Decode:** ${decCodecs.length ? decCodecs.join(', ') : 'None'} (Reason: ${getItem('Video Decode Reason')})`,
 +      `- **Vulkan Video Encode:** ${encCodecs.length ? encCodecs.join(', ') : 'None'}`,
-+      `- **System:** ${sys}`,
-+    ].join('\n');
++    ];
++    const vt = vulkanDashboard?.items.find(
++        (i) => i.label === 'Vulkan Video Telemetry');
++    if (vt) {
++      lines.push(`- **Video Sessions:** ${vt.value}${vt.sublabel ? ' (' + vt.sublabel + ')' : ''}`);
++    }
++    lines.push(`- **System:** ${sys}`);
++    return lines.join('\n');
 +  }
  }
  
