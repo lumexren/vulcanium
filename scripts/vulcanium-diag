@@ -6,12 +6,14 @@ for arg in "$@"; do
   case "$arg" in
     --json) MODE="json" ;;
     --bug-report) MODE="bug" ;;
+    --check-compat) MODE="compat" ;;
     -h|--help)
       cat <<'EOF'
-Usage: vulcanium-diag [--json | --bug-report]
+Usage: vulcanium-diag [--json | --bug-report | --check-compat]
 
 Inspects Linux graphics environment, Wayland protocols, Vulkan ICDs,
 Vulkan Video extensions, flags files, and crash-guard state for Vulcanium.
+With --check-compat, compares local hardware against live telemetry data.
 EOF
       exit 0
       ;;
@@ -161,6 +163,240 @@ json_array() {
   done
   printf ']'
 }
+
+if [[ "$MODE" == "compat" ]]; then
+  if ! command -v curl >/dev/null 2>&1; then
+    echo "Error: curl is required for --check-compat." >&2
+    exit 1
+  fi
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "Error: python3 is required for --check-compat." >&2
+    exit 1
+  fi
+
+  # Detect compositor name matching telemetry convention
+  comp="other"
+  if [[ "$session_type" == "x11" ]]; then
+    comp="x11"
+  elif [[ "$session_type" == "wayland" ]]; then
+    if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
+      comp="hyprland"
+    elif [[ -n "${SWAYSOCK:-}" ]]; then
+      comp="sway"
+    else
+      desk_lc="${desktop,,}"
+      if [[ "$desk_lc" == *"kde"* || "$desk_lc" == *"plasma"* ]]; then
+        comp="kwin"
+      elif [[ "$desk_lc" == *"hyprland"* ]]; then
+        comp="hyprland"
+      elif [[ "$desk_lc" == *"gnome"* ]]; then
+        comp="mutter"
+      elif [[ "$desk_lc" == *"sway"* ]]; then
+        comp="sway"
+      elif [[ "$desk_lc" == *"cosmic"* ]]; then
+        comp="cosmic"
+      elif [[ "$desk_lc" == *"niri"* ]]; then
+        comp="niri"
+      elif [[ "$desk_lc" == *"xfce"* ]]; then
+        comp="xfce"
+      fi
+    fi
+  fi
+
+  # Detect primary GPU PCI vendor/device IDs (prefer non-virtio, non-empty)
+  pci_vendor=""
+  pci_device=""
+  for card in /sys/class/drm/card[0-9]*/device; do
+    [[ -r "$card/vendor" && -r "$card/device" ]] || continue
+    v=$(tr -d '[:space:]' < "$card/vendor" 2>/dev/null | tr 'A-F' 'a-f')
+    d=$(tr -d '[:space:]' < "$card/device" 2>/dev/null | tr 'A-F' 'a-f')
+    [[ -n "$v" && -n "$d" ]] || continue
+    # Skip virtio / qemu placeholder if a real GPU is available
+    if [[ -z "$pci_vendor" || "$pci_vendor" == "0x1af4" || "$pci_vendor" == "0x1234" ]]; then
+      pci_vendor="$v"
+      pci_device="$d"
+    fi
+    if [[ "$v" == "0x10de" || "$v" == "0x1002" ]]; then
+      pci_vendor="$v"
+      pci_device="$d"
+      break
+    fi
+  done
+
+  # Fallback to vulkaninfo --summary if sysfs didn't yield PCI IDs
+  if [[ -z "$pci_vendor" && -n "${vk_sum:-}" ]]; then
+    pci_vendor=$(printf '%s\n' "$vk_sum" | awk -F= '/vendorID/{gsub(/[[:space:]]/,"",$2); print tolower($2); exit}')
+    pci_device=$(printf '%s\n' "$vk_sum" | awk -F= '/deviceID/{gsub(/[[:space:]]/,"",$2); print tolower($2); exit}')
+  fi
+
+  local_drv=""
+  if [[ "$pci_vendor" == "0x10de" && -r /sys/module/nvidia/version ]]; then
+    local_drv=$(tr -d '[:space:]' < /sys/module/nvidia/version 2>/dev/null || true)
+  elif [[ -n "${vk_sum:-}" ]]; then
+    local_drv=$(printf '%s\n' "$vk_sum" | awk -F= '/driverInfo/{sub(/^[[:space:]]+/,"",$2); print $2; exit}')
+  fi
+
+  stats_url="${VULCANIUM_STATS_URL:-https://vulcanium.lumexren.workers.dev/v1/stats?limit=200}"
+  stats_json=""
+  if ! stats_json=$(curl -fsSL --max-time 8 "$stats_url" 2>/dev/null); then
+    echo "Error: Failed to fetch telemetry stats from $stats_url" >&2
+    exit 1
+  fi
+
+  V_VENDOR="$pci_vendor" \
+  V_DEVICE="$pci_device" \
+  V_DRIVER="$local_drv" \
+  V_COMP="$comp" \
+  V_SESSION="$session_type" \
+  V_STATS_JSON="$stats_json" \
+  python3 - <<'PY'
+import json, os, sys
+
+vendor = (os.environ.get("V_VENDOR") or "").lower()
+device = (os.environ.get("V_DEVICE") or "").lower()
+driver = os.environ.get("V_DRIVER") or "unknown"
+comp = os.environ.get("V_COMP") or "other"
+session = os.environ.get("V_SESSION") or "unknown"
+
+try:
+    data = json.loads(os.environ.get("V_STATS_JSON") or "{}")
+except Exception as e:
+    print(f"Error: Invalid JSON from telemetry API: {e}", file=sys.stderr)
+    sys.exit(1)
+
+reports = data.get("clients") or data.get("recent_reports") or {}
+advisories = data.get("driver_advisories") or []
+
+vendor_names = {
+    "0x10de": "NVIDIA",
+    "0x1002": "AMD",
+    "0x8086": "Intel",
+}
+
+def row_status(entry):
+    render = entry.get("render") or {}
+    video = entry.get("video") or {}
+    runtime = entry.get("runtime") or {}
+    if render.get("software_fallback"):
+        return "Fallback"
+    if (runtime.get("gpu_crash_count") or 0) > 0:
+        return "Fallback"
+    if not (video.get("decode") or []):
+        return "Partial"
+    if render.get("explicit_sync") == "disabled":
+        bk = render.get("backend") or ""
+        gv = ((entry.get("gpu") or {}).get("vendor") or "").lower()
+        if not (gv == "0x10de" and bk == "SkiaGraphite"):
+            return "Partial"
+    return "OK"
+
+def summarize(items):
+    counts = {"OK": 0, "Partial": 0, "Fallback": 0}
+    backends = {}
+    dec_codecs = set()
+    enc_codecs = set()
+    for e in items:
+        st = row_status(e)
+        counts[st] = counts.get(st, 0) + 1
+        bk = (e.get("render") or {}).get("backend") or "unknown"
+        backends[bk] = backends.get(bk, 0) + 1
+        for c in (e.get("video") or {}).get("decode") or []:
+            dec_codecs.add(c)
+        for c in (e.get("video") or {}).get("encode") or []:
+            enc_codecs.add(c)
+    return counts, backends, sorted(dec_codecs), sorted(enc_codecs)
+
+exact = []
+same_vendor = []
+for _id, entry in reports.items():
+    gpu = entry.get("gpu") or {}
+    ev = (gpu.get("vendor") or "").lower()
+    ed = (gpu.get("device") or "").lower()
+    if vendor and ev == vendor:
+        same_vendor.append(entry)
+        if device and ed == device:
+            exact.append(entry)
+
+print("=== Vulcanium Compatibility Check ===")
+vlabel = vendor_names.get(vendor, vendor or "unknown")
+print(f"Local GPU:       {vlabel} ({vendor or '?'}:{device or '?'})")
+print(f"Local Driver:    {driver}")
+print(f"Session / Comp:  {session} / {comp}")
+print(f"Telemetry Pool:  {len(reports)} installs")
+print()
+
+if exact:
+    c, bk, dec, enc = summarize(exact)
+    print(f"--- Exact PCI Match ({vendor}:{device}): {len(exact)} install(s) ---")
+    print(f"  Status:        OK={c['OK']}  Partial={c['Partial']}  Fallback={c['Fallback']}")
+    print(f"  Backends:      " + ", ".join(f"{k}={v}" for k, v in sorted(bk.items())))
+    print(f"  Decode Codecs: " + (", ".join(dec) if dec else "(none)"))
+    print(f"  Encode Codecs: " + (", ".join(enc) if enc else "(none)"))
+else:
+    print(f"--- Exact PCI Match ({vendor}:{device}): none in telemetry ---")
+print()
+
+if same_vendor:
+    c, bk, dec, enc = summarize(same_vendor)
+    print(f"--- Same Vendor ({vlabel}): {len(same_vendor)} install(s) ---")
+    print(f"  Status:        OK={c['OK']}  Partial={c['Partial']}  Fallback={c['Fallback']}")
+    print(f"  Backends:      " + ", ".join(f"{k}={v}" for k, v in sorted(bk.items())))
+    print(f"  Decode Codecs: " + (", ".join(dec) if dec else "(none)"))
+    print(f"  Encode Codecs: " + (", ".join(enc) if enc else "(none)"))
+else:
+    print(f"--- Same Vendor ({vlabel}): none in telemetry ---")
+
+drv_major = 0
+for tok in driver.split("."):
+    if tok.isdigit():
+        drv_major = int(tok)
+        break
+    break
+
+matched_adv = []
+for adv in advisories:
+    av = (adv.get("gpu_vendor") or "").lower()
+    ad = str(adv.get("driver_version") or "")
+    if vendor and av == vendor:
+        if ad and driver != "unknown" and (driver.startswith(ad.split(".")[0]) or ad.startswith(driver.split(".")[0])):
+            matched_adv.append(adv)
+        elif not ad:
+            matched_adv.append(adv)
+
+if matched_adv:
+    print()
+    print("--- Driver Advisories ---")
+    for adv in matched_adv:
+        print(
+            f"  [!] {adv.get('driver_vendor') or vlabel} {adv.get('driver_version') or ''} "
+            f"({adv.get('vulkan_driver') or 'unknown'}): "
+            f"crashes={adv.get('crashes', 0)}, fallbacks={adv.get('fallbacks', 0)}, no_decode={adv.get('no_decode', 0)}"
+        )
+
+print()
+print("--- Recommended ~/.config/vulcanium-flags.conf ---")
+flags = [
+    "--ozone-platform-hint=auto" if session == "wayland" else "--ozone-platform=x11",
+    "--use-gl=angle",
+    "--use-angle=vulkan",
+    "--enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE,VulkanVideoDecode,VulkanVideoEncode",
+    "--ignore-gpu-blocklist",
+    "--enable-gpu-rasterization",
+    "--enable-zero-copy",
+    "--enable-gpu-memory-buffer-video-frames",
+    "--enable-native-gpu-memory-buffers",
+]
+if vendor == "0x10de" and (0 < drv_major < 570):
+    flags.append("--disable-wayland-drm-syncobj")
+for line in flags:
+    print(f"  {line}")
+if vendor == "0x10de":
+    print()
+    print("Note: If you enable SkiaGraphite on NVIDIA, Vulcanium auto-disables")
+    print("      wp_linux_drm_syncobj_manager_v1 (override: --enable-wayland-drm-syncobj).")
+PY
+  exit 0
+fi
 
 if [[ "$MODE" == "json" ]]; then
   printf '{\n'
