@@ -273,13 +273,14 @@
 +#endif  // MEDIA_GPU_VULKAN_VULKAN_VIDEO_DEVICE_H_
 --- /dev/null
 +++ b/media/gpu/vulkan/vulkan_video_device.cc
-@@ -0,0 +1,1404 @@
+@@ -0,0 +1,1519 @@
 +// Copyright 2026 The Vulcanium Authors
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
 +
 +#include "media/gpu/vulkan/vulkan_video_device.h"
 +
++#include <dlfcn.h>
 +#include <drm_fourcc.h>
 +
 +#include <unistd.h>
@@ -300,7 +301,9 @@
 +#include "base/functional/bind.h"
 +#include "base/logging.h"
 +#include "base/message_loop/message_pump_type.h"
++#include "base/metrics/histogram_macros.h"
 +#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
 +#include "base/task/sequenced_task_runner.h"
 +#include "media/ffmpeg/ffmpeg_common.h"
 +
@@ -1065,12 +1068,117 @@
 +  return instance.get();
 +}
 +
++std::optional<std::string> ResolveVulkanDeviceArg(const char* raw_arg) {
++  if (!raw_arg || !*raw_arg) {
++    return std::nullopt;
++  }
++  const std::string_view spec(raw_arg);
++  bool all_digits = true;
++  for (unsigned char c : spec) {
++    if (!std::isdigit(c)) {
++      all_digits = false;
++      break;
++    }
++  }
++  if (all_digits) {
++    return std::string(spec);
++  }
++
++  std::string lower = base::ToLowerASCII(spec);
++  uint32_t want_vendor = 0;
++  std::optional<uint32_t> want_device;
++  if (lower == "nvidia") {
++    want_vendor = 0x10de;
++  } else if (lower == "amd") {
++    want_vendor = 0x1002;
++  } else if (lower == "intel") {
++    want_vendor = 0x8086;
++  } else {
++    auto parse_hex = [](std::string_view s, uint32_t* out) -> bool {
++      if (s.starts_with("0x") || s.starts_with("0X")) {
++        s.remove_prefix(2);
++      }
++      return !s.empty() && base::HexStringToUInt(s, out);
++    };
++    const size_t colon = lower.find(':');
++    if (colon != std::string::npos) {
++      uint32_t dev = 0;
++      if (!parse_hex(std::string_view(lower).substr(0, colon), &want_vendor) ||
++          !parse_hex(std::string_view(lower).substr(colon + 1), &dev)) {
++        return std::string(spec);
++      }
++      want_device = dev;
++    } else if (!parse_hex(lower, &want_vendor)) {
++      return std::string(spec);
++    }
++  }
++
++  void* lib = dlopen("libvulkan.so.1", RTLD_LAZY | RTLD_LOCAL);
++  if (!lib) {
++    return std::nullopt;
++  }
++  auto p_create_inst = reinterpret_cast<PFN_vkCreateInstance>(
++      dlsym(lib, "vkCreateInstance"));
++  auto p_destroy_inst = reinterpret_cast<PFN_vkDestroyInstance>(
++      dlsym(lib, "vkDestroyInstance"));
++  auto p_enum_pd = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(
++      dlsym(lib, "vkEnumeratePhysicalDevices"));
++  auto p_get_props = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
++      dlsym(lib, "vkGetPhysicalDeviceProperties"));
++  if (!p_create_inst || !p_destroy_inst || !p_enum_pd || !p_get_props) {
++    dlclose(lib);
++    return std::nullopt;
++  }
++
++  VkApplicationInfo app_info{};
++  app_info.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
++  app_info.pApplicationName = "VulcaniumDeviceResolver";
++  app_info.apiVersion = VK_API_VERSION_1_2;
++  VkInstanceCreateInfo ci{};
++  ci.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
++  ci.pApplicationInfo = &app_info;
++  VkInstance inst = VK_NULL_HANDLE;
++  if (p_create_inst(&ci, nullptr, &inst) != VK_SUCCESS ||
++      inst == VK_NULL_HANDLE) {
++    dlclose(lib);
++    return std::nullopt;
++  }
++
++  std::optional<std::string> matched_idx;
++  uint32_t count = 0;
++  if (p_enum_pd(inst, &count, nullptr) == VK_SUCCESS && count > 0) {
++    std::vector<VkPhysicalDevice> pds(count);
++    if (p_enum_pd(inst, &count, pds.data()) == VK_SUCCESS) {
++      for (uint32_t i = 0; i < count; ++i) {
++        VkPhysicalDeviceProperties props{};
++        p_get_props(pds[i], &props);
++        if (props.vendorID == want_vendor &&
++            (!want_device.has_value() || props.deviceID == *want_device)) {
++          matched_idx = base::NumberToString(i);
++          break;
++        }
++      }
++    }
++  }
++  p_destroy_inst(inst, nullptr);
++  dlclose(lib);
++  if (!matched_idx.has_value()) {
++    LOG(WARNING) << "VulkanVideoDevice: VULCANIUM_VK_DEVICE='" << spec
++                 << "' did not match any Vulkan physical device";
++  }
++  return matched_idx;
++}
++
 +bool VulkanVideoDevice::EnsureInitializedLocked() {
 +  if (!device_ctx_) {
++    std::string resolved_device;
 +    const char* device_arg = nullptr;
 +    if (const char* vk_dev_env = std::getenv("VULCANIUM_VK_DEVICE");
 +        vk_dev_env && *vk_dev_env) {
-+      device_arg = vk_dev_env;
++      if (auto r = ResolveVulkanDeviceArg(vk_dev_env); r.has_value()) {
++        resolved_device = std::move(*r);
++        device_arg = resolved_device.c_str();
++      }
 +    } else if (const char* dri_prime = std::getenv("DRI_PRIME");
 +               dri_prime && *dri_prime && std::string_view(dri_prime) != "0") {
 +      bool all_digits = true;
@@ -1114,6 +1222,13 @@
 +    auto* vk_dev =
 +        dev_ctx ? static_cast<AVVulkanDeviceContext*>(dev_ctx->hwctx) : nullptr;
 +    InitCopyInfo(vk_dev, &copy_info_);
++    const int vram_gb = static_cast<int>(
++        (copy_info_.total_device_local_vram_bytes + (512ULL * 1024 * 1024)) /
++        (1024ULL * 1024 * 1024));
++    if (vram_gb > 0) {
++      UMA_HISTOGRAM_EXACT_LINEAR("Vulcanium.Gpu.VramGb",
++                                 std::clamp(vram_gb, 1, 255), 256);
++    }
 +    ProbeVideoCapabilities(vk_dev, copy_info_.procs, &caps_,
 +                           &copy_info_.has_memory_budget);
 +    VLOG(1) << "VulkanVideoDevice VRAM total="
