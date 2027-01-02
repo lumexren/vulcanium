@@ -269,7 +269,7 @@
  
  #if BUILDFLAG(IS_WIN)
  #include "services/webnn/webnn_switches.h"
-@@ -295,9 +321,667 @@
+@@ -295,9 +321,669 @@
        /*auto_expire=*/false, /*should_animate=*/false);
  }
  
@@ -633,7 +633,9 @@
 +  payload.Set("variant", variant);
 +  payload.Set("gpu_vendor", gpu_vendor);
 +  payload.Set("gpu_device", gpu_device);
-+  payload.Set("gpu_name", active.device_string);
++  payload.Set("gpu_name",
++              active.device_string.empty() ? gpu_info.gl_renderer
++                                           : active.device_string);
 +  payload.Set("driver_vendor", driver_vendor);
 +  payload.Set("driver_version", driver_version);
 +  payload.Set("vulkan_api", vulkan_api);
