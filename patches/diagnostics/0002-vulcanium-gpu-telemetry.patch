@@ -222,7 +222,7 @@
       FEATURE_VALUE_TYPE(features::kForceEnableWebGpuInterop)},
 --- a/chrome/browser/ui/startup/bad_flags_prompt.cc
 +++ b/chrome/browser/ui/startup/bad_flags_prompt.cc
-@@ -5,9 +5,12 @@
+@@ -5,6 +5,9 @@
  #include "chrome/browser/ui/startup/bad_flags_prompt.h"
  
  #include <algorithm>
@@ -232,10 +232,7 @@
  #include <string>
  #include <string_view>
  #include <variant>
- 
- #include "base/base_switches.h"
- #include "base/check.h"
-@@ -57,6 +60,33 @@
+@@ -60,6 +63,33 @@
  #include "ui/base/resource/scoped_startup_resource_bundle.h"
  #include "ui/gfx/native_ui_types.h"
  #include "ui/views/views_switches.h"
@@ -269,7 +266,18 @@
  
  #if BUILDFLAG(IS_WIN)
  #include "services/webnn/webnn_switches.h"
-@@ -295,9 +321,755 @@
+@@ -166,10 +196,6 @@
+     // updating components won't be performed until shutdown.
+     switches::kDisableBestEffortTasks,
+ 
+-    // GPU sanboxing isn't implemented for the Web GPU API yet meaning it would
+-    // be possible to read GPU data for other Chromium processes.
+-    switches::kEnableUnsafeWebGPU,
+-
+ #if BUILDFLAG(IS_WIN)
+     // These flags allow loading libraries from specified paths, which may
+     // compromise process integrity and security.
+@@ -309,9 +335,863 @@
        /*auto_expire=*/false, /*should_animate=*/false);
  }
  
@@ -470,32 +478,23 @@
 +  return base::HexEncodeLower(mac);
 +}
 +
-+void SendVulcaniumTelemetryAttempt(int retries_left) {
-+  if (!base::FeatureList::IsEnabled(features::kVulcaniumTelemetry) ||
-+      !g_browser_process || !g_browser_process->shared_url_loader_factory()) {
-+    return;
-+  }
++struct VulcaniumTelemetryBase {
++  base::DictValue payload;
++  std::string dedup_key;
++  uint32_t vendor_id = 0;
++  base::FilePath cache_dir;
++  base::FilePath last_sent_path;
++  GURL endpoint;
++};
++
++std::optional<VulcaniumTelemetryBase> BuildVulcaniumTelemetryBase() {
 +  auto* gpu_mgr = content::GpuDataManager::GetInstance();
 +  if (!gpu_mgr) {
-+    return;
++    return std::nullopt;
 +  }
 +  const gpu::GPUInfo gpu_info = gpu_mgr->GetGPUInfo();
 +  if (!gpu_info.IsInitialized()) {
-+    if (retries_left > 0) {
-+      base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
-+          FROM_HERE,
-+          base::BindOnce(&SendVulcaniumTelemetryAttempt, retries_left - 1),
-+          base::Seconds(3));
-+    }
-+    return;
-+  }
-+  if (gpu_info.video_decode_accelerator_supported_profiles.empty() &&
-+      retries_left > 0) {
-+    base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
-+        FROM_HERE,
-+        base::BindOnce(&SendVulcaniumTelemetryAttempt, retries_left - 1),
-+        base::Seconds(3));
-+    return;
++    return std::nullopt;
 +  }
 +
 +  const auto& active = gpu_info.active_gpu();
@@ -716,9 +715,7 @@
 +  payload.Set("variant", variant);
 +  payload.Set("gpu_vendor", gpu_vendor);
 +  payload.Set("gpu_device", gpu_device);
-+  payload.Set("gpu_name",
-+              active.device_string.empty() ? gpu_info.gl_renderer
-+                                           : active.device_string);
++  payload.Set("gpu_name", active.device_string);
 +  payload.Set("driver_vendor", driver_vendor);
 +  payload.Set("driver_version", driver_version);
 +  payload.Set("vulkan_api", vulkan_api);
@@ -748,14 +745,263 @@
 +      (env_url && *env_url)
 +          ? env_url
 +          : "https://vulcanium.lumexren.workers.dev/v1/report");
-+  if (!endpoint.is_valid()) {
++
++  return VulcaniumTelemetryBase{
++      std::move(payload), dedup_key, active.vendor_id,
++      cache_dir,          last_sent_path, endpoint};
++}
++
++void UploadVulcaniumTelemetryJson(
++    GURL endpoint_arg,
++    base::FilePath cache_dir_arg,
++    base::FilePath last_sent_arg,
++    std::string dedup_key_arg,
++    base::OnceCallback<void(bool, std::string)> on_done,
++    std::optional<std::string> json_body) {
++  if (!json_body.has_value()) {
++    if (on_done) {
++      std::move(on_done).Run(false, "Skipped (disabled or already sent).");
++    }
++    return;
++  }
++  if (!g_browser_process || !g_browser_process->shared_url_loader_factory()) {
++    if (on_done) {
++      std::move(on_done).Run(false, "Network stack unavailable.");
++    }
++    return;
++  }
++  auto challenge_req = std::make_unique<network::ResourceRequest>();
++  challenge_req->url = endpoint_arg.Resolve("/v1/challenge");
++  challenge_req->method = "GET";
++  challenge_req->credentials_mode = network::mojom::CredentialsMode::kOmit;
++  challenge_req->load_flags =
++      net::LOAD_DO_NOT_SAVE_COOKIES | net::LOAD_DISABLE_CACHE;
++  challenge_req->headers.SetHeader("X-Vulcanium-Client",
++                                   "vulcanium-telemetry/4");
++
++  constexpr net::NetworkTrafficAnnotationTag kTrafficAnnotation =
++      net::DefineNetworkTrafficAnnotation("vulcanium_gpu_telemetry",
++                                          R"(
++        semantics {
++          sender: "Vulcanium GPU Telemetry"
++          description:
++            "Sends anonymous GPU, driver, and Vulkan capability metadata once "
++            "per browser or driver update when chrome://flags/#vulcanium-telemetry "
++            "is enabled, or when manually triggered from chrome://settings/help."
++          trigger: "Browser startup or manual user confirmation."
++          data: "GPU vendor/device IDs, driver version, Vulkan/codec caps."
++          destination: OTHER
++        }
++        policy {
++          cookies_allowed: NO
++          setting: "Controlled by chrome://settings/help and chrome://flags/#vulcanium-telemetry."
++        })");
++
++  auto ch_loader = network::SimpleURLLoader::Create(std::move(challenge_req),
++                                                    kTrafficAnnotation);
++  ch_loader->SetTimeoutDuration(base::Seconds(10));
++  auto* ch_loader_ptr = ch_loader.get();
++  ch_loader_ptr->DownloadToString(
++      g_browser_process->shared_url_loader_factory().get(),
++      base::BindOnce(
++          [](std::unique_ptr<network::SimpleURLLoader> owned_ch,
++             GURL post_url,
++             base::FilePath cache_dir_step2,
++             base::FilePath last_sent_step2,
++             std::string dedup_key_step2,
++             std::string body_str,
++             base::OnceCallback<void(bool, std::string)> cb_step2,
++             std::optional<std::string> ch_body) {
++            if (!ch_body.has_value()) {
++              VLOG(1) << "VulcaniumTelemetry: challenge failed";
++              if (cb_step2) {
++                std::move(cb_step2).Run(false, "Challenge request failed.");
++              }
++              return;
++            }
++            auto parsed =
++                base::JSONReader::ReadDict(*ch_body, base::JSON_PARSE_RFC);
++            if (!parsed.has_value()) {
++              if (cb_step2) {
++                std::move(cb_step2).Run(false, "Invalid challenge response.");
++              }
++              return;
++            }
++            const std::string* nonce = parsed->FindString("nonce");
++            const std::string* token = parsed->FindString("token");
++            std::optional<double> ts_num = parsed->FindDouble("ts");
++            std::optional<int> bits = parsed->FindInt("bits");
++            if (!nonce || !token || !ts_num.has_value() || !bits.has_value()) {
++              if (cb_step2) {
++                std::move(cb_step2).Run(false, "Incomplete challenge payload.");
++              }
++              return;
++            }
++            const std::string ts_str =
++                base::NumberToString(static_cast<int64_t>(*ts_num));
++            base::ThreadPool::PostTaskAndReplyWithResult(
++                FROM_HERE, {base::TaskPriority::BEST_EFFORT},
++                base::BindOnce(
++                    [](std::string n,
++                       std::string t,
++                       std::string tok,
++                       int b,
++                       std::string body)
++                        -> std::optional<VulcaniumChallengeProof> {
++                      std::string pow = SolveVulcaniumPow(n, body, b);
++                      if (pow.empty()) {
++                        return std::nullopt;
++                      }
++                      std::string sig = SignVulcaniumReport(
++                          VULCANIUM_TELEMETRY_SECRET, t, n, body);
++                      return VulcaniumChallengeProof{
++                          std::move(n), std::move(t), std::move(tok),
++                          std::move(pow), std::move(sig)};
++                    },
++                    *nonce, ts_str, *token, *bits, body_str),
++                base::BindOnce(
++                    [](GURL url_final,
++                       base::FilePath dir_final,
++                       base::FilePath path_final,
++                       std::string key_final,
++                       std::string body_final,
++                       base::OnceCallback<void(bool, std::string)> cb_final,
++                       std::optional<VulcaniumChallengeProof> proof) {
++                      if (!proof.has_value() || !g_browser_process ||
++                          !g_browser_process->shared_url_loader_factory()) {
++                        if (cb_final) {
++                          std::move(cb_final).Run(
++                              false, "Proof-of-work or network failed.");
++                        }
++                        return;
++                      }
++                      auto request =
++                          std::make_unique<network::ResourceRequest>();
++                      request->url = std::move(url_final);
++                      request->method = "POST";
++                      request->credentials_mode =
++                          network::mojom::CredentialsMode::kOmit;
++                      request->load_flags = net::LOAD_DO_NOT_SAVE_COOKIES |
++                                            net::LOAD_DISABLE_CACHE;
++                      request->headers.SetHeader("X-Vulcanium-Client",
++                                                 "vulcanium-telemetry/4");
++                      request->headers.SetHeader("X-Vulcanium-Nonce",
++                                                 proof->nonce);
++                      request->headers.SetHeader("X-Vulcanium-Ts", proof->ts);
++                      request->headers.SetHeader("X-Vulcanium-Token",
++                                                 proof->token);
++                      request->headers.SetHeader("X-Vulcanium-Pow", proof->pow);
++                      if (!proof->sig.empty()) {
++                        request->headers.SetHeader("X-Vulcanium-Sig",
++                                                   proof->sig);
++                      }
++                      constexpr net::NetworkTrafficAnnotationTag
++                          kPostAnnotation = net::DefineNetworkTrafficAnnotation(
++                              "vulcanium_gpu_telemetry_post",
++                              R"(
++        semantics {
++          sender: "Vulcanium GPU Telemetry"
++          description:
++            "Sends anonymous GPU, driver, and Vulkan capability metadata once "
++            "per browser or driver update when chrome://flags/#vulcanium-telemetry "
++            "is enabled, or when manually triggered from chrome://settings/help."
++          trigger: "Browser startup or manual user confirmation."
++          data: "GPU vendor/device IDs, driver version, Vulkan/codec caps."
++          destination: OTHER
++        }
++        policy {
++          cookies_allowed: NO
++          setting: "Controlled by chrome://settings/help and chrome://flags/#vulcanium-telemetry."
++        })");
++                      auto loader = network::SimpleURLLoader::Create(
++                          std::move(request), kPostAnnotation);
++                      loader->AttachStringForUpload(body_final,
++                                                    "application/json");
++                      loader->SetTimeoutDuration(base::Seconds(10));
++                      auto* loader_ptr = loader.get();
++                      loader_ptr->DownloadToString(
++                          g_browser_process->shared_url_loader_factory().get(),
++                          base::BindOnce(
++                              [](std::unique_ptr<network::SimpleURLLoader>
++                                     owned_loader,
++                                 base::FilePath dir_done,
++                                 base::FilePath path_done,
++                                 std::string key_done,
++                                 base::OnceCallback<void(bool, std::string)>
++                                     cb_done,
++                                 std::optional<std::string> response_body) {
++                                const bool ok = response_body.has_value();
++                                if (ok) {
++                                  base::ThreadPool::PostTask(
++                                      FROM_HERE,
++                                      {base::MayBlock(),
++                                       base::TaskPriority::BEST_EFFORT},
++                                      base::BindOnce(
++                                          [](base::FilePath dir,
++                                             base::FilePath path,
++                                             std::string key) {
++                                            base::CreateDirectory(dir);
++                                            base::WriteFile(path, key + "\n");
++                                          },
++                                          std::move(dir_done),
++                                          std::move(path_done),
++                                          std::move(key_done)));
++                                }
++                                VLOG(1) << "VulcaniumTelemetry: upload "
++                                        << (ok ? "succeeded"
++                                               : "skipped/failed");
++                                if (cb_done) {
++                                  std::move(cb_done).Run(
++                                      ok,
++                                      ok ? "Telemetry sent successfully."
++                                         : "Upload failed.");
++                                }
++                              },
++                              std::move(loader), std::move(dir_final),
++                              std::move(path_final), std::move(key_final),
++                              std::move(cb_final)),
++                          4096);
++                    },
++                    std::move(post_url), std::move(cache_dir_step2),
++                    std::move(last_sent_step2), std::move(dedup_key_step2),
++                    body_str, std::move(cb_step2)));
++          },
++          std::move(ch_loader), std::move(endpoint_arg),
++          std::move(cache_dir_arg), std::move(last_sent_arg),
++          std::move(dedup_key_arg), *json_body, std::move(on_done)),
++      4096);
++}
++
++void SendVulcaniumTelemetryAttempt(int retries_left) {
++  if (!base::FeatureList::IsEnabled(features::kVulcaniumTelemetry) ||
++      !g_browser_process || !g_browser_process->shared_url_loader_factory()) {
++    return;
++  }
++  auto* gpu_mgr = content::GpuDataManager::GetInstance();
++  if (!gpu_mgr) {
++    return;
++  }
++  const gpu::GPUInfo gpu_info = gpu_mgr->GetGPUInfo();
++  if (!gpu_info.IsInitialized() ||
++      (gpu_info.video_decode_accelerator_supported_profiles.empty() &&
++       retries_left > 0)) {
++    if (retries_left > 0) {
++      base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++          FROM_HERE,
++          base::BindOnce(&SendVulcaniumTelemetryAttempt, retries_left - 1),
++          base::Seconds(3));
++    }
++    return;
++  }
++
++  auto base_data = BuildVulcaniumTelemetryBase();
++  if (!base_data.has_value() || !base_data->endpoint.is_valid()) {
 +    return;
 +  }
 +
 +  const base::FilePath disabled_path =
 +      GetVulcaniumDir("XDG_CONFIG_HOME", ".config")
 +          .Append("telemetry_disabled");
-+  const uint32_t active_vendor_id = active.vendor_id;
 +  base::ThreadPool::PostTaskAndReplyWithResult(
 +      FROM_HERE, {base::MayBlock(), base::TaskPriority::BEST_EFFORT},
 +      base::BindOnce(
@@ -787,215 +1033,12 @@
 +                                                             vendor_id_arg));
 +            return base::WriteJson(payload_arg);
 +          },
-+          std::move(payload), last_sent_path, disabled_path, dedup_key,
-+          active_vendor_id),
-+      base::BindOnce(
-+          [](GURL endpoint_arg,
-+             base::FilePath cache_dir_arg,
-+             base::FilePath last_sent_arg,
-+             std::string dedup_key_arg,
-+             std::optional<std::string> json_body) {
-+            if (!json_body.has_value() ||
-+                !base::FeatureList::IsEnabled(features::kVulcaniumTelemetry) ||
-+                !g_browser_process ||
-+                !g_browser_process->shared_url_loader_factory()) {
-+              return;
-+            }
-+            auto challenge_req = std::make_unique<network::ResourceRequest>();
-+            challenge_req->url = endpoint_arg.Resolve("/v1/challenge");
-+            challenge_req->method = "GET";
-+            challenge_req->credentials_mode =
-+                network::mojom::CredentialsMode::kOmit;
-+            challenge_req->load_flags =
-+                net::LOAD_DO_NOT_SAVE_COOKIES | net::LOAD_DISABLE_CACHE;
-+            challenge_req->headers.SetHeader("X-Vulcanium-Client",
-+                                             "vulcanium-telemetry/4");
-+
-+            constexpr net::NetworkTrafficAnnotationTag kTrafficAnnotation =
-+                net::DefineNetworkTrafficAnnotation("vulcanium_gpu_telemetry",
-+                                                    R"(
-+        semantics {
-+          sender: "Vulcanium GPU Telemetry"
-+          description:
-+            "Sends anonymous GPU, driver, and Vulkan capability metadata once "
-+            "per browser or driver update when chrome://flags/#vulcanium-telemetry "
-+            "is enabled."
-+          trigger: "Browser startup when GPU/driver/version changes."
-+          data: "GPU vendor/device IDs, driver version, Vulkan/codec caps."
-+          destination: OTHER
-+        }
-+        policy {
-+          cookies_allowed: NO
-+          setting: "Controlled by chrome://flags/#vulcanium-telemetry."
-+        })");
-+
-+            auto ch_loader = network::SimpleURLLoader::Create(
-+                std::move(challenge_req), kTrafficAnnotation);
-+            ch_loader->SetTimeoutDuration(base::Seconds(10));
-+            auto* ch_loader_ptr = ch_loader.get();
-+            ch_loader_ptr->DownloadToString(
-+                g_browser_process->shared_url_loader_factory().get(),
-+                base::BindOnce(
-+                    [](std::unique_ptr<network::SimpleURLLoader> owned_ch,
-+                       GURL post_url,
-+                       base::FilePath cache_dir_step2,
-+                       base::FilePath last_sent_step2,
-+                       std::string dedup_key_step2,
-+                       std::string body_str,
-+                       std::optional<std::string> ch_body) {
-+                      if (!ch_body.has_value()) {
-+                        VLOG(1) << "VulcaniumTelemetry: challenge failed";
-+                        return;
-+                      }
-+                      auto parsed = base::JSONReader::ReadDict(
-+                          *ch_body, base::JSON_PARSE_RFC);
-+                      if (!parsed.has_value()) {
-+                        return;
-+                      }
-+                      const std::string* nonce = parsed->FindString("nonce");
-+                      const std::string* token = parsed->FindString("token");
-+                      std::optional<double> ts_num = parsed->FindDouble("ts");
-+                      std::optional<int> bits = parsed->FindInt("bits");
-+                      if (!nonce || !token || !ts_num.has_value() ||
-+                          !bits.has_value()) {
-+                        return;
-+                      }
-+                      const std::string ts_str = base::NumberToString(
-+                          static_cast<int64_t>(*ts_num));
-+                      base::ThreadPool::PostTaskAndReplyWithResult(
-+                          FROM_HERE, {base::TaskPriority::BEST_EFFORT},
-+                          base::BindOnce(
-+                              [](std::string n,
-+                                 std::string t,
-+                                 std::string tok,
-+                                 int b,
-+                                 std::string body)
-+                                  -> std::optional<VulcaniumChallengeProof> {
-+                                std::string pow = SolveVulcaniumPow(n, body, b);
-+                                if (pow.empty()) {
-+                                  return std::nullopt;
-+                                }
-+                                std::string sig = SignVulcaniumReport(
-+                                    VULCANIUM_TELEMETRY_SECRET, t, n, body);
-+                                return VulcaniumChallengeProof{
-+                                    std::move(n), std::move(t), std::move(tok),
-+                                    std::move(pow), std::move(sig)};
-+                              },
-+                              *nonce, ts_str, *token, *bits, body_str),
-+                          base::BindOnce(
-+                              [](GURL url_final,
-+                                 base::FilePath dir_final,
-+                                 base::FilePath path_final,
-+                                 std::string key_final,
-+                                 std::string body_final,
-+                                 std::optional<VulcaniumChallengeProof> proof) {
-+                                if (!proof.has_value() || !g_browser_process ||
-+                                    !g_browser_process
-+                                         ->shared_url_loader_factory()) {
-+                                  return;
-+                                }
-+                                auto request =
-+                                    std::make_unique<network::ResourceRequest>();
-+                                request->url = std::move(url_final);
-+                                request->method = "POST";
-+                                request->credentials_mode =
-+                                    network::mojom::CredentialsMode::kOmit;
-+                                request->load_flags =
-+                                    net::LOAD_DO_NOT_SAVE_COOKIES |
-+                                    net::LOAD_DISABLE_CACHE;
-+                                request->headers.SetHeader(
-+                                    "X-Vulcanium-Client",
-+                                    "vulcanium-telemetry/4");
-+                                request->headers.SetHeader(
-+                                    "X-Vulcanium-Nonce", proof->nonce);
-+                                request->headers.SetHeader(
-+                                    "X-Vulcanium-Ts", proof->ts);
-+                                request->headers.SetHeader(
-+                                    "X-Vulcanium-Token", proof->token);
-+                                request->headers.SetHeader(
-+                                    "X-Vulcanium-Pow", proof->pow);
-+                                if (!proof->sig.empty()) {
-+                                  request->headers.SetHeader(
-+                                      "X-Vulcanium-Sig", proof->sig);
-+                                }
-+                                constexpr net::NetworkTrafficAnnotationTag
-+                                    kPostAnnotation =
-+                                        net::DefineNetworkTrafficAnnotation(
-+                                            "vulcanium_gpu_telemetry_post",
-+                                            R"(
-+        semantics {
-+          sender: "Vulcanium GPU Telemetry"
-+          description:
-+            "Sends anonymous GPU, driver, and Vulkan capability metadata once "
-+            "per browser or driver update when chrome://flags/#vulcanium-telemetry "
-+            "is enabled."
-+          trigger: "Browser startup when GPU/driver/version changes."
-+          data: "GPU vendor/device IDs, driver version, Vulkan/codec caps."
-+          destination: OTHER
-+        }
-+        policy {
-+          cookies_allowed: NO
-+          setting: "Controlled by chrome://flags/#vulcanium-telemetry."
-+        })");
-+                                auto loader = network::SimpleURLLoader::Create(
-+                                    std::move(request), kPostAnnotation);
-+                                loader->AttachStringForUpload(
-+                                    body_final, "application/json");
-+                                loader->SetTimeoutDuration(base::Seconds(10));
-+                                auto* loader_ptr = loader.get();
-+                                loader_ptr->DownloadToString(
-+                                    g_browser_process
-+                                        ->shared_url_loader_factory()
-+                                        .get(),
-+                                    base::BindOnce(
-+                                        [](std::unique_ptr<
-+                                               network::SimpleURLLoader>
-+                                               owned_loader,
-+                                           base::FilePath dir_done,
-+                                           base::FilePath path_done,
-+                                           std::string key_done,
-+                                           std::optional<std::string>
-+                                               response_body) {
-+                                          if (response_body.has_value()) {
-+                                            base::ThreadPool::PostTask(
-+                                                FROM_HERE,
-+                                                {base::MayBlock(),
-+                                                 base::TaskPriority::
-+                                                     BEST_EFFORT},
-+                                                base::BindOnce(
-+                                                    [](base::FilePath dir,
-+                                                       base::FilePath path,
-+                                                       std::string key) {
-+                                                      base::CreateDirectory(
-+                                                          dir);
-+                                                      base::WriteFile(
-+                                                          path, key + "\n");
-+                                                    },
-+                                                    std::move(dir_done),
-+                                                    std::move(path_done),
-+                                                    std::move(key_done)));
-+                                          }
-+                                          VLOG(1)
-+                                              << "VulcaniumTelemetry: upload "
-+                                              << (response_body.has_value()
-+                                                      ? "succeeded"
-+                                                      : "skipped/failed");
-+                                        },
-+                                        std::move(loader), std::move(dir_final),
-+                                        std::move(path_final),
-+                                        std::move(key_final)),
-+                                    4096);
-+                              },
-+                              std::move(post_url), std::move(cache_dir_step2),
-+                              std::move(last_sent_step2),
-+                              std::move(dedup_key_step2), body_str));
-+                    },
-+                    std::move(ch_loader), std::move(endpoint_arg),
-+                    std::move(cache_dir_arg), std::move(last_sent_arg),
-+                    std::move(dedup_key_arg), *json_body),
-+                4096);
-+          },
-+          endpoint, cache_dir, last_sent_path, dedup_key));
++          std::move(base_data->payload), base_data->last_sent_path,
++          disabled_path, base_data->dedup_key, base_data->vendor_id),
++      base::BindOnce(&UploadVulcaniumTelemetryJson, base_data->endpoint,
++                     base_data->cache_dir, base_data->last_sent_path,
++                     base_data->dedup_key,
++                     base::OnceCallback<void(bool, std::string)>()));
 +}
 +
 +void ScheduleVulcaniumTelemetry() {
@@ -1017,6 +1060,79 @@
 +
  }  // namespace
  
++#if BUILDFLAG(IS_LINUX)
++void GetVulcaniumTelemetryPreviewJson(
++    base::OnceCallback<void(std::string)> callback) {
++  auto base_data = BuildVulcaniumTelemetryBase();
++  if (!base_data.has_value()) {
++    std::move(callback).Run("{\"error\": \"GPU info not initialized yet.\"}");
++    return;
++  }
++  base::ThreadPool::PostTaskAndReplyWithResult(
++      FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
++      base::BindOnce(
++          [](base::DictValue payload_arg, uint32_t vendor_id_arg) {
++            const auto& env = features::GetVulcaniumLinuxEnv();
++            payload_arg.Set("client_id", GetOrCreateVulcaniumClientId());
++            payload_arg.Set("distro", env.distro);
++            payload_arg.Set("kernel", env.kernel);
++            payload_arg.Set("session_type", env.session_type);
++            payload_arg.Set("compositor", env.compositor);
++            payload_arg.Set("wayland_hdr", env.wayland_hdr);
++            payload_arg.Set(
++                "wayland_explicit_sync",
++                features::DetectVulcaniumWaylandExplicitSync(env,
++                                                             vendor_id_arg));
++            auto pretty = base::WriteJsonWithOptions(
++                payload_arg, base::OPTIONS_PRETTY_PRINT);
++            return pretty.value_or("{}");
++          },
++          std::move(base_data->payload), base_data->vendor_id),
++      std::move(callback));
++}
++
++void SendVulcaniumTelemetryManual(
++    base::OnceCallback<void(bool, std::string)> callback) {
++  auto base_data = BuildVulcaniumTelemetryBase();
++  if (!base_data.has_value() || !base_data->endpoint.is_valid()) {
++    std::move(callback).Run(false, "GPU info or endpoint unavailable.");
++    return;
++  }
++  base::ThreadPool::PostTaskAndReplyWithResult(
++      FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
++      base::BindOnce(
++          [](base::DictValue payload_arg,
++             uint32_t vendor_id_arg) -> std::optional<std::string> {
++            const auto& env = features::GetVulcaniumLinuxEnv();
++            payload_arg.Set("client_id", GetOrCreateVulcaniumClientId());
++            payload_arg.Set("distro", env.distro);
++            payload_arg.Set("kernel", env.kernel);
++            payload_arg.Set("session_type", env.session_type);
++            payload_arg.Set("compositor", env.compositor);
++            payload_arg.Set("wayland_hdr", env.wayland_hdr);
++            payload_arg.Set(
++                "wayland_explicit_sync",
++                features::DetectVulcaniumWaylandExplicitSync(env,
++                                                             vendor_id_arg));
++            return base::WriteJson(payload_arg);
++          },
++          std::move(base_data->payload), base_data->vendor_id),
++      base::BindOnce(
++          [](GURL ep,
++             base::FilePath cdir,
++             base::FilePath lpath,
++             std::string dkey,
++             base::OnceCallback<void(bool, std::string)> cb,
++             std::optional<std::string> json_body) {
++            UploadVulcaniumTelemetryJson(std::move(ep), std::move(cdir),
++                                         std::move(lpath), std::move(dkey),
++                                         std::move(cb), std::move(json_body));
++          },
++          base_data->endpoint, base_data->cache_dir, base_data->last_sent_path,
++          base_data->dedup_key, std::move(callback)));
++}
++#endif  // BUILDFLAG(IS_LINUX)
++
  void ShowBadFlagsPrompt(content::WebContents* web_contents) {
 +#if BUILDFLAG(IS_LINUX)
 +  MaybeShowVulcaniumTelemetryNotice(web_contents);
@@ -1025,6 +1141,37 @@
  // On Android, ShowBadFlagsPrompt doesn't show the warning notification
  // for flags which are not available in about:flags.
  #if !BUILDFLAG(IS_ANDROID)
+--- a/chrome/browser/ui/startup/bad_flags_prompt.h
++++ b/chrome/browser/ui/startup/bad_flags_prompt.h
+@@ -5,8 +5,12 @@
+ #ifndef CHROME_BROWSER_UI_STARTUP_BAD_FLAGS_PROMPT_H_
+ #define CHROME_BROWSER_UI_STARTUP_BAD_FLAGS_PROMPT_H_
+ 
++#include <string>
+ #include <string_view>
+ 
++#include "base/functional/callback_forward.h"
++#include "build/build_config.h"
++
+ namespace content {
+ class WebContents;
+ }
+@@ -26,4 +30,15 @@
+ // Shows a warning dialog if the originally specified user data dir was invalid.
+ void MaybeShowInvalidUserDataDirWarningDialog();
+ 
++#if BUILDFLAG(IS_LINUX)
++// Builds the pretty-printed anonymous telemetry JSON payload without sending.
++void GetVulcaniumTelemetryPreviewJson(
++    base::OnceCallback<void(std::string)> callback);
++
++// Manually sends the anonymous telemetry payload (bypassing dedup and the
++// telemetry_disabled flag file) and invokes |callback(ok, status_message)|.
++void SendVulcaniumTelemetryManual(
++    base::OnceCallback<void(bool, std::string)> callback);
++#endif
++
+ #endif  // CHROME_BROWSER_UI_STARTUP_BAD_FLAGS_PROMPT_H_
 --- a/chrome/browser/ui/startup/BUILD.gn
 +++ b/chrome/browser/ui/startup/BUILD.gn
 @@ -15,6 +15,7 @@
@@ -1097,9 +1244,15 @@
    if (!GpuDataManagerImpl::GetInstance()->IsGpuProcessUsingHardwareGpu()) {
      const gpu::GPUInfo gpu_info_for_hardware_gpu =
          GpuDataManagerImpl::GetInstance()->GetGPUInfoForHardwareGpu();
+--- a/chrome/browser/ui/webui/settings/BUILD.gn
++++ b/chrome/browser/ui/webui/settings/BUILD.gn
+@@ -315,2 +315,3 @@
+     "//chrome/browser/ui/signin",
++    "//chrome/browser/ui/startup",
+     "//chrome/browser/ui/sync",
 --- a/chrome/browser/ui/webui/settings/about_handler.h
 +++ b/chrome/browser/ui/webui/settings/about_handler.h
-@@ -78,4 +78,10 @@
+@@ -78,4 +78,17 @@
    // Opens the help page. |args| must be empty.
    void HandleOpenHelpPage(const base::ListValue& args);
  
@@ -1107,6 +1260,13 @@
 +  void HandleGetVulcaniumTelemetryEnabled(const base::ListValue& args);
 +  void OnGotVulcaniumTelemetryEnabled(std::string callback_id, bool enabled);
 +  void HandleSetVulcaniumTelemetryEnabled(const base::ListValue& args);
++  void HandleGetVulcaniumTelemetryPreview(const base::ListValue& args);
++  void OnGotVulcaniumTelemetryPreview(std::string callback_id,
++                                      std::string json);
++  void HandleSendVulcaniumTelemetryNow(const base::ListValue& args);
++  void OnSentVulcaniumTelemetryManual(std::string callback_id,
++                                      bool ok,
++                                      std::string message);
 +#endif
 +
  #if BUILDFLAG(IS_CHROMEOS)
@@ -1119,15 +1279,18 @@
  #include <limits>
  #include <string>
  #include <string_view>
-@@ -47,6 +48,7 @@
+@@ -47,6 +48,10 @@
  #include "content/public/browser/web_contents.h"
  #include "content/public/browser/web_ui.h"
  #include "content/public/browser/web_ui_data_source.h"
 +#include "gpu/config/gpu_finch_features.h"
++#if BUILDFLAG(IS_LINUX)
++#include "chrome/browser/ui/startup/bad_flags_prompt.h"
++#endif
  #include "ui/base/l10n/l10n_util.h"
  #include "v8/include/v8-version-string.h"
  
-@@ -314,4 +316,14 @@
+@@ -314,4 +319,22 @@
    web_ui()->RegisterMessageCallback(
        "openHelpPage", base::BindRepeating(&AboutHandler::HandleOpenHelpPage,
                                            base::Unretained(this)));
@@ -1140,9 +1303,17 @@
 +      "setVulcaniumTelemetryEnabled",
 +      base::BindRepeating(&AboutHandler::HandleSetVulcaniumTelemetryEnabled,
 +                          base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "getVulcaniumTelemetryPreview",
++      base::BindRepeating(&AboutHandler::HandleGetVulcaniumTelemetryPreview,
++                          base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "sendVulcaniumTelemetryNow",
++      base::BindRepeating(&AboutHandler::HandleSendVulcaniumTelemetryNow,
++                          base::Unretained(this)));
 +#endif
  #if BUILDFLAG(IS_CHROMEOS)
-@@ -983,4 +995,66 @@
+@@ -983,4 +1006,104 @@
  }
  #endif  // BUILDFLAG(IS_CHROMEOS)
  
@@ -1206,6 +1377,44 @@
 +          },
 +          config_dir, disabled_path, enabled));
 +}
++
++void AboutHandler::HandleGetVulcaniumTelemetryPreview(
++    const base::ListValue& args) {
++  if (args.size() < 1 || !args[0].is_string()) {
++    return;
++  }
++  AllowJavascript();
++  const std::string& callback_id = args[0].GetString();
++  GetVulcaniumTelemetryPreviewJson(
++      base::BindOnce(&AboutHandler::OnGotVulcaniumTelemetryPreview,
++                     weak_factory_.GetWeakPtr(), callback_id));
++}
++
++void AboutHandler::OnGotVulcaniumTelemetryPreview(std::string callback_id,
++                                                   std::string json) {
++  ResolveJavascriptCallback(base::Value(callback_id), base::Value(json));
++}
++
++void AboutHandler::HandleSendVulcaniumTelemetryNow(
++    const base::ListValue& args) {
++  if (args.size() < 1 || !args[0].is_string()) {
++    return;
++  }
++  AllowJavascript();
++  const std::string& callback_id = args[0].GetString();
++  SendVulcaniumTelemetryManual(
++      base::BindOnce(&AboutHandler::OnSentVulcaniumTelemetryManual,
++                     weak_factory_.GetWeakPtr(), callback_id));
++}
++
++void AboutHandler::OnSentVulcaniumTelemetryManual(std::string callback_id,
++                                                   bool ok,
++                                                   std::string message) {
++  base::DictValue result;
++  result.Set("ok", ok);
++  result.Set("message", message);
++  ResolveJavascriptCallback(base::Value(callback_id), base::Value(std::move(result)));
++}
 +#endif  // BUILDFLAG(IS_LINUX)
 +
  }  // namespace settings
@@ -1221,17 +1430,19 @@
 +
  /**
   * Enumeration of all possible update statuses. The string literals must match
-@@ -58,4 +62,9 @@
+@@ -58,4 +62,11 @@
    /** Opens the help page. */
    openHelpPage(): void;
  
 +  // <if expr="is_linux">
 +  getVulcaniumTelemetryEnabled(): Promise<boolean>;
 +  setVulcaniumTelemetryEnabled(enabled: boolean): void;
++  getVulcaniumTelemetryPreview(): Promise<string>;
++  sendVulcaniumTelemetryNow(): Promise<{ok: boolean, message: string}>;
 +  // </if>
 +
    // <if expr="_google_chrome">
-@@ -94,5 +103,15 @@
+@@ -94,5 +105,24 @@
    openHelpPage() {
      chrome.send('openHelpPage');
    }
@@ -1244,43 +1455,61 @@
 +  setVulcaniumTelemetryEnabled(enabled: boolean) {
 +    chrome.send('setVulcaniumTelemetryEnabled', [enabled]);
 +  }
++
++  getVulcaniumTelemetryPreview() {
++    return sendWithPromise<string>('getVulcaniumTelemetryPreview');
++  }
++
++  sendVulcaniumTelemetryNow() {
++    return sendWithPromise<{ok: boolean, message: string}>(
++        'sendVulcaniumTelemetryNow');
++  }
 +  // </if>
  
    // <if expr="_google_chrome">
 --- a/chrome/browser/resources/settings/about_page/about_page.ts
 +++ b/chrome/browser/resources/settings/about_page/about_page.ts
-@@ -16,5 +16,8 @@
+@@ -16,5 +16,9 @@
  import 'chrome://resources/cr_elements/cr_icon/cr_icon.js';
  import 'chrome://resources/cr_elements/cr_link_row/cr_link_row.js';
  import 'chrome://resources/cr_elements/icons.html.js';
 +// <if expr="is_linux">
++import 'chrome://resources/cr_elements/cr_dialog/cr_dialog.js';
 +import 'chrome://resources/cr_elements/cr_toggle/cr_toggle.js';
 +// </if>
  
  import {PrefServiceObserverMixinLit} from '/shared/settings/prefs2/pref_service_observer_mixin_lit.js';
-@@ -95,6 +98,10 @@
+@@ -95,6 +99,14 @@
        // <if expr="_google_chrome">
        feedbackAllowedPref_: {type: Object},
        // </if>
 +
 +      // <if expr="is_linux">
 +      vulcaniumTelemetryEnabled_: {type: Boolean},
++      vulcaniumTelemetryDialogOpen_: {type: Boolean},
++      vulcaniumTelemetryPreviewJson_: {type: String},
++      vulcaniumTelemetrySending_: {type: Boolean},
++      vulcaniumTelemetryStatus_: {type: String},
 +      // </if>
      };
    }
  
-@@ -132,6 +139,10 @@
+@@ -132,6 +144,14 @@
        chrome.settingsPrivate.PrefObject<boolean>|undefined;
    // </if>
  
 +  // <if expr="is_linux">
 +  protected accessor vulcaniumTelemetryEnabled_: boolean = true;
++  protected accessor vulcaniumTelemetryDialogOpen_: boolean = false;
++  protected accessor vulcaniumTelemetryPreviewJson_: string = '';
++  protected accessor vulcaniumTelemetrySending_: boolean = false;
++  protected accessor vulcaniumTelemetryStatus_: string = '';
 +  // </if>
 +
    private aboutBrowserProxy_: AboutPageBrowserProxy =
        AboutPageBrowserProxyImpl.getInstance();
  
-@@ -148,5 +159,11 @@
+@@ -148,5 +168,11 @@
      // <if expr="_google_chrome">
      this.mirrorPref('feedback_allowed', 'feedbackAllowedPref_');
      // </if>
@@ -1292,7 +1521,7 @@
 +    // </if>
    }
  
-@@ -349,4 +366,11 @@
+@@ -349,4 +375,44 @@
    }
    // </if>
  
@@ -1301,12 +1530,45 @@
 +    this.vulcaniumTelemetryEnabled_ = e.detail;
 +    this.aboutBrowserProxy_.setVulcaniumTelemetryEnabled(e.detail);
 +  }
++
++  protected onVulcaniumTelemetryPreviewClick_() {
++    this.vulcaniumTelemetryStatus_ = '';
++    this.vulcaniumTelemetryPreviewJson_ = 'Loading...';
++    this.vulcaniumTelemetryDialogOpen_ = true;
++    this.aboutBrowserProxy_.getVulcaniumTelemetryPreview().then(json => {
++      this.vulcaniumTelemetryPreviewJson_ = json;
++    }).catch(() => {
++      this.vulcaniumTelemetryPreviewJson_ = 'Failed to build telemetry preview.';
++    });
++  }
++
++  protected onVulcaniumTelemetryDialogCancel_() {
++    if (this.vulcaniumTelemetrySending_) {
++      return;
++    }
++    this.vulcaniumTelemetryDialogOpen_ = false;
++  }
++
++  protected onVulcaniumTelemetryConfirmSend_() {
++    this.vulcaniumTelemetrySending_ = true;
++    this.vulcaniumTelemetryStatus_ = 'Sending...';
++    this.aboutBrowserProxy_.sendVulcaniumTelemetryNow().then(res => {
++      this.vulcaniumTelemetrySending_ = false;
++      this.vulcaniumTelemetryStatus_ = res.message;
++      if (res.ok) {
++        this.vulcaniumTelemetryDialogOpen_ = false;
++      }
++    }).catch(() => {
++      this.vulcaniumTelemetrySending_ = false;
++      this.vulcaniumTelemetryStatus_ = 'Failed to send telemetry.';
++    });
++  }
 +  // </if>
 +
    // <if expr="not is_chromeos">
 --- a/chrome/browser/resources/settings/about_page/about_page_action_rows.html.ts
 +++ b/chrome/browser/resources/settings/about_page/about_page_action_rows.html.ts
-@@ -36,4 +36,22 @@
+@@ -36,4 +36,66 @@
 +<if expr="is_linux">
 +  <div class="cr-row two-line hr" id="vulcaniumTelemetryRow">
 +    <div class="flex cr-padded-text">
@@ -1316,14 +1578,58 @@
 +        <a href="https://vulcanium.lumexren.workers.dev" target="_blank">
 +          Hardware Compatibility
 +        </a>
++        ${this.vulcaniumTelemetryStatus_ ? html`
++          <span> · ${this.vulcaniumTelemetryStatus_}</span>
++        ` : ''}
 +      </div>
 +    </div>
++    <cr-button id="vulcaniumTelemetrySendBtn"
++        style="margin-inline-end: 12px;"
++        ?disabled="${this.vulcaniumTelemetrySending_}"
++        @click="${this.onVulcaniumTelemetryPreviewClick_}">
++      Send now
++    </cr-button>
 +    <cr-toggle id="vulcaniumTelemetryToggle"
 +        aria-label="Vulcanium Telemetry"
 +        ?checked="${this.vulcaniumTelemetryEnabled_}"
 +        @change="${this.onVulcaniumTelemetryChange_}">
 +    </cr-toggle>
 +  </div>
++  ${this.vulcaniumTelemetryDialogOpen_ ? html`
++    <cr-dialog id="vulcaniumTelemetryDialog" show-on-attach
++        @close="${this.onVulcaniumTelemetryDialogCancel_}">
++      <div slot="title">Send Vulcanium Telemetry</div>
++      <div slot="body">
++        <div class="secondary" style="margin-bottom: 8px;">
++          The following anonymous JSON payload will be sent to
++          https://vulcanium.lumexren.workers.dev/v1/report:
++        </div>
++        <pre id="vulcaniumTelemetryPreview"
++            style="max-height: 320px; overflow: auto; padding: 10px;
++                   border-radius: 6px; background: var(--cr-fallback-color-surface-variant, rgba(128,128,128,0.12));
++                   font-family: monospace; font-size: 12px;
++                   white-space: pre-wrap; word-break: break-word; margin: 0;"
++        >${this.vulcaniumTelemetryPreviewJson_}</pre>
++        ${this.vulcaniumTelemetryStatus_ ? html`
++          <div class="secondary" style="margin-top: 8px;">
++            ${this.vulcaniumTelemetryStatus_}
++          </div>
++        ` : ''}
++      </div>
++      <div slot="button-container">
++        <cr-button class="cancel-button"
++            ?disabled="${this.vulcaniumTelemetrySending_}"
++            @click="${this.onVulcaniumTelemetryDialogCancel_}">
++          Cancel
++        </cr-button>
++        <cr-button class="action-button" id="vulcaniumTelemetryConfirmBtn"
++            ?disabled="${this.vulcaniumTelemetrySending_}"
++            @click="${this.onVulcaniumTelemetryConfirmSend_}">
++          ${this.vulcaniumTelemetrySending_ ? 'Sending...' : 'Confirm & Send'}
++        </cr-button>
++      </div>
++    </cr-dialog>
++  ` : ''}
 +</if>
  <if expr="_google_chrome">
  ${this.shouldShowReportIssue_() ? html`
